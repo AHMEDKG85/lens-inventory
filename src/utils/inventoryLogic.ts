@@ -1,5 +1,8 @@
 import type {
+  AuthErrorDetails,
   AxisType,
+  BarcodeLookupResult,
+  BarcodeMapping,
   DailySalesPoint,
   DetailedInventoryReport,
   FinishedLens,
@@ -68,6 +71,7 @@ export function createInitialInventory(): InventoryData {
     sales: [],
     saleMode: true,
     lowThresholds: { ...DEFAULT_LOW_THRESHOLDS },
+    barcodes: {},
     _t: 0,
   };
 }
@@ -399,6 +403,287 @@ export function searchLenses(
   return results;
 }
 
+export function normalizeBarcodeValue(raw: string): string {
+  return raw
+    .trim()
+    .replace(/[٠-٩]/g, (d) => String(ARABIC_DIGITS.indexOf(d)))
+    .replace(/\s+/g, ' ')
+    .slice(0, 128);
+}
+
+export function barcodeDocId(rawCode: string): string {
+  const code = normalizeBarcodeValue(rawCode);
+  if (/^[a-zA-Z0-9_-]{1,120}$/.test(code)) {
+    return `bc_${code}`;
+  }
+  const bytes = new TextEncoder().encode(code);
+  let hex = '';
+  for (const b of bytes) {
+    hex += b.toString(16).padStart(2, '0');
+  }
+  if (hex.length <= 120) {
+    return `bch_${hex}`;
+  }
+  let hash = 2166136261;
+  for (const b of bytes) {
+    hash ^= b;
+    hash = Math.imul(hash, 16777619);
+  }
+  const suffix = (hash >>> 0).toString(16).padStart(8, '0');
+  return `bch_${hex.slice(0, 112)}_${suffix}`;
+}
+
+function detectSheetFromBarcodeText(
+  text: string,
+  sphToken: string,
+  cylToken: string,
+): SheetId {
+  const lower = text.toLowerCase();
+  if (/\bmix\b/.test(lower)) return 'mix';
+  if (/\(\+\)|\+\s*b-?n|\bplus\b/.test(lower)) return 'plus';
+  if (/\(-\)|-\s*b-?n|\bminus\b/.test(lower)) return 'minus';
+
+  const sphSign = sphToken.startsWith('+') ? '+' : sphToken.startsWith('-') ? '-' : '';
+  const cylSign = cylToken.startsWith('+') ? '+' : cylToken.startsWith('-') ? '-' : '';
+  if (sphSign && cylSign && sphSign !== cylSign) return 'mix';
+  if (sphSign === '+') return 'plus';
+  if (sphSign === '-') return 'minus';
+  return 'minus';
+}
+
+export function parseStructuredLensBarcode(
+  rawCode: string,
+  data: InventoryData,
+): { sheetId: SheetId; sph: string; cyl: string } | null {
+  const code = normalizeBarcodeValue(rawCode);
+  if (!code) return null;
+
+  // 1. JSON format e.g. {"s":"minus","r":"1.25","c":"0.50"}
+  if (code.startsWith('{') && code.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(code) as Record<string, unknown>;
+      const rawSheet = String(parsed.s ?? parsed.sheetId ?? '').toLowerCase() as SheetId;
+      const rawSph = String(parsed.r ?? parsed.sph ?? '');
+      const rawCyl = String(parsed.c ?? parsed.cyl ?? 'plano');
+      if (SHEET_IDS.includes(rawSheet) && rawSph) {
+        const sph = normalizePower(rawSph.replace(/^[-+]/, ''));
+        const cyl = normalizePower(rawCyl.replace(/^[-+]/, '')) || 'plano';
+        const sheet = data.sheets[rawSheet];
+        if (sheet && sheet.rows.includes(sph) && sheet.cols.includes(cyl)) {
+          return { sheetId: rawSheet, sph, cyl };
+        }
+      }
+    } catch {
+      // Not valid JSON; continue trying optical formats
+    }
+  }
+
+  // 2. Explicit SPH / CYL labels: e.g. "SPH -1.25 CYL 0.50" or "(-) B-N — SPH 1.25 / CYL 0.50"
+  const sphMatch = code.match(/\bsph\s*[:=\-]?\s*([+-]?(?:plano|\d+(?:\.\d{1,2})?))/i);
+  if (sphMatch) {
+    const rawSphToken = sphMatch[1];
+    const cylMatch = code.match(/\bcyl\s*[:=\-]?\s*([+-]?(?:plano|\d+(?:\.\d{1,2})?))/i);
+    const rawCylToken = cylMatch ? cylMatch[1] : 'plano';
+    const sheetId = detectSheetFromBarcodeText(code, rawSphToken, rawCylToken);
+    const sph = normalizePower(rawSphToken.replace(/^[-+]/, ''));
+    const cyl = normalizePower(rawCylToken.replace(/^[-+]/, '')) || 'plano';
+    const sheet = data.sheets[sheetId];
+    if (sheet && sheet.rows.includes(sph) && sheet.cols.includes(cyl)) {
+      return { sheetId, sph, cyl };
+    }
+  }
+
+  // 3. Shorthand optical pair: must clearly contain decimal, plano, sign, or lens prefix
+  // (Never misinterpret plain numeric EAN-13/UPC barcodes like "6221034567890" as a power)
+  const looksLikePower =
+    /\bplano\b/i.test(code) ||
+    /\./.test(code) ||
+    /\bmix\b/i.test(code) ||
+    /b-?n/i.test(code);
+  if (!looksLikePower) return null;
+
+  const cleaned = code
+    .replace(/\(\s*[-+]\s*\)\s*b-?n/gi, ' ')
+    .replace(/\bb-?n\b/gi, ' ')
+    .replace(/\bmix\b/gi, ' ')
+    .replace(/[—–]/g, ' ')
+    .trim();
+
+  const tokens = cleaned.match(/[+-]?(?:plano|\d+(?:\.\d{1,2})?)/gi);
+  if (!tokens || tokens.length === 0 || tokens.length > 2) return null;
+
+  const rawSphToken = tokens[0];
+  const rawCylToken = tokens[1] ?? 'plano';
+  if (!/plano|\./i.test(rawSphToken) && (!tokens[1] || !/plano|\./i.test(rawCylToken))) {
+    return null;
+  }
+
+  const sheetId = detectSheetFromBarcodeText(code, rawSphToken, rawCylToken);
+  const sph = normalizePower(rawSphToken.replace(/^[-+]/, ''));
+  const cyl = normalizePower(rawCylToken.replace(/^[-+]/, '')) || 'plano';
+  const sheet = data.sheets[sheetId];
+  if (sheet && sheet.rows.includes(sph) && sheet.cols.includes(cyl)) {
+    return { sheetId, sph, cyl };
+  }
+
+  return null;
+}
+
+export function resolveBarcodeLookup(
+  data: InventoryData,
+  rawCode: string,
+): BarcodeLookupResult {
+  const code = normalizeBarcodeValue(rawCode);
+  if (!code) return { kind: 'invalid', code: '' };
+
+  const thresholds = sanitizeLowThresholds(data.lowThresholds);
+  const mapped = data.barcodes[code];
+  if (mapped && SHEET_IDS.includes(mapped.s)) {
+    const sheet = data.sheets[mapped.s];
+    const qty = sheet?.q[cellKey(mapped.r, mapped.c)] || 0;
+    const isFinished = data.finished.some(
+      (f) => f.s === mapped.s && f.r === mapped.r && f.c === mapped.c,
+    );
+    return {
+      kind: 'matched',
+      source: 'mapping',
+      code,
+      sheetId: mapped.s,
+      sph: mapped.r,
+      cyl: mapped.c,
+      qty,
+      isFinished,
+      lowThreshold: thresholds[mapped.s],
+    };
+  }
+
+  const structured = parseStructuredLensBarcode(code, data);
+  if (structured) {
+    const sheet = data.sheets[structured.sheetId];
+    const qty = sheet?.q[cellKey(structured.sph, structured.cyl)] || 0;
+    const isFinished = data.finished.some(
+      (f) =>
+        f.s === structured.sheetId &&
+        f.r === structured.sph &&
+        f.c === structured.cyl,
+    );
+    return {
+      kind: 'matched',
+      source: 'structured',
+      code,
+      sheetId: structured.sheetId,
+      sph: structured.sph,
+      cyl: structured.cyl,
+      qty,
+      isFinished,
+      lowThreshold: thresholds[structured.sheetId],
+    };
+  }
+
+  return { kind: 'unlinked', code };
+}
+
+export function linkBarcodeToLens(
+  data: InventoryData,
+  rawCode: string,
+  sheetId: SheetId,
+  sph: string,
+  cyl: string,
+  nowMs = Date.now(),
+): { ok: boolean; nextData: InventoryData; mapping?: BarcodeMapping; error?: string } {
+  const code = normalizeBarcodeValue(rawCode);
+  if (!code) {
+    return { ok: false, nextData: data, error: 'اكتب أو امسح كود باركود صالح أولاً' };
+  }
+  const sheet = data.sheets[sheetId];
+  if (!sheet || !sheet.rows.includes(sph) || !sheet.cols.includes(cyl)) {
+    return { ok: false, nextData: data, error: 'المقاس المحدد غير موجود في الجدول' };
+  }
+  const mapping: BarcodeMapping = {
+    id: barcodeDocId(code),
+    code,
+    s: sheetId,
+    r: sph,
+    c: cyl,
+    t: nowMs,
+  };
+  return {
+    ok: true,
+    mapping,
+    nextData: {
+      ...data,
+      _t: nowMs,
+      barcodes: {
+        ...data.barcodes,
+        [code]: mapping,
+      },
+    },
+  };
+}
+
+export function formatFirebaseAuthError(
+  error: unknown,
+  currentHostname = '',
+): AuthErrorDetails {
+  const rawMessage = error instanceof Error ? error.message : String(error || '');
+  const objCode =
+    error && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code
+      : '';
+  const matchedCode = rawMessage.match(/\((auth\/[a-z0-9-]+)\)/i)?.[1] || '';
+  const code = objCode || matchedCode || 'auth/unknown';
+  const domain = currentHostname.trim() || 'localhost';
+
+  if (code === 'auth/unauthorized-domain' || rawMessage.includes('auth/unauthorized-domain')) {
+    return {
+      code: 'auth/unauthorized-domain',
+      isUnauthorizedDomain: true,
+      isPopupIssue: false,
+      domain,
+      message: `هذا النطاق (${domain}) غير مضاف بعد ضمن الدومينات المصرح لها في Firebase Authentication.`,
+    };
+  }
+
+  if (code === 'auth/popup-blocked') {
+    return {
+      code,
+      isUnauthorizedDomain: false,
+      isPopupIssue: true,
+      domain,
+      message: 'تم حظر نافذة تسجيل الدخول المنبثقة. اسمح للنوافذ المنبثقة في المتصفح أو استخدم خيار إعادة التوجيه.',
+    };
+  }
+
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return {
+      code,
+      isUnauthorizedDomain: false,
+      isPopupIssue: true,
+      domain,
+      message:
+        'تم إغلاق نافذة تسجيل الدخول قبل إتمام العملية (أو قام المتصفح/مانع الإعلانات بإغلاقها تلقائيًا).',
+    };
+  }
+
+  if (code === 'auth/network-request-failed') {
+    return {
+      code,
+      isUnauthorizedDomain: false,
+      isPopupIssue: false,
+      domain,
+      message: 'تعذر الاتصال بخدمة المصادقة. تحقق من اتصالك بالإنترنت ثم أعد المحاولة.',
+    };
+  }
+
+  return {
+    code,
+    isUnauthorizedDomain: false,
+    isPopupIssue: false,
+    domain,
+    message: rawMessage || 'تعذر تسجيل الدخول عبر Google',
+  };
+}
+
 export function computeLowStockAlerts(data: InventoryData): LowStockAlertItem[] {
   const thresholds = sanitizeLowThresholds(data.lowThresholds);
   const alerts: LowStockAlertItem[] = [];
@@ -714,17 +999,47 @@ export function parseLegacyOrCurrentBackup(rawJson: string): InventoryData {
         }))
     : [];
 
+  const barcodes: Record<string, BarcodeMapping> = {};
+  if (parsed.barcodes && typeof parsed.barcodes === 'object') {
+    for (const [rawKey, entry] of Object.entries(parsed.barcodes)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const code = normalizeBarcodeValue(String(entry.code || rawKey));
+      if (!code || !SHEET_IDS.includes(entry.s) || !entry.r || !entry.c) continue;
+      barcodes[code] = {
+        id: barcodeDocId(code),
+        code,
+        s: entry.s,
+        r: String(entry.r).slice(0, 20),
+        c: String(entry.c).slice(0, 20),
+        t: Number(entry.t) || Date.now(),
+      };
+    }
+  }
+
   return {
     sheets: nextSheets,
     finished,
     sales,
     saleMode: typeof parsed.saleMode === 'boolean' ? parsed.saleMode : true,
     lowThresholds: sanitizeLowThresholds(parsed.lowThresholds),
+    barcodes,
     _t: typeof parsed._t === 'number' ? parsed._t : Date.now(),
   };
 }
 
 export function serializeBackup(data: InventoryData): string {
+  const cleanBarcodes: Record<string, Omit<BarcodeMapping, 'id'>> = {};
+  for (const [code, entry] of Object.entries(data.barcodes || {})) {
+    if (!entry) continue;
+    cleanBarcodes[code] = {
+      code: entry.code,
+      s: entry.s,
+      r: entry.r,
+      c: entry.c,
+      t: entry.t,
+    };
+  }
+
   return JSON.stringify(
     {
       sheets: data.sheets,
@@ -732,6 +1047,7 @@ export function serializeBackup(data: InventoryData): string {
       sales: data.sales.map(({ t, s, r, c, n }) => ({ t, s, r, c, n })),
       saleMode: data.saleMode,
       lowThresholds: sanitizeLowThresholds(data.lowThresholds),
+      barcodes: cleanBarcodes,
       _t: data._t || Date.now(),
     },
     null,

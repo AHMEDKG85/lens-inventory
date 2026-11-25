@@ -3,17 +3,23 @@ import assert from 'node:assert/strict';
 import {
   addAxisValue,
   applyQuantityChange,
+  barcodeDocId,
   computeDetailedInventoryReport,
   computeLast30DaysSalesTrend,
   computeLowStockAlerts,
   computeMonthlyStats,
   createInitialInventory,
   finishedDocId,
+  formatFirebaseAuthError,
   groupFinishedLensesBySheet,
+  linkBarcodeToLens,
   markLensArrived,
+  normalizeBarcodeValue,
   normalizePower,
   parseLegacyOrCurrentBackup,
+  parseStructuredLensBarcode,
   removeAxisValue,
+  resolveBarcodeLookup,
   sanitizeLowThresholds,
   searchLenses,
   serializeBackup,
@@ -201,4 +207,80 @@ test('computeDetailedInventoryReport aggregates stocked units, low stock flags, 
   assert.equal(minusGroup.items[1].sph, '1.00');
   assert.equal(minusGroup.items[1].isLow, true);
 });
+
+test('parseStructuredLensBarcode parses optical codes and ignores commercial EAN-13 digits', () => {
+  const state = createInitialInventory();
+
+  assert.equal(parseStructuredLensBarcode('6221034567890', state), null);
+  assert.deepEqual(parseStructuredLensBarcode('-1.25/0.50', state), {
+    sheetId: 'minus',
+    sph: '1.25',
+    cyl: '0.50',
+  });
+  assert.deepEqual(parseStructuredLensBarcode('SPH +2.00 CYL 0.75', state), {
+    sheetId: 'plus',
+    sph: '2.00',
+    cyl: '0.75',
+  });
+  assert.deepEqual(parseStructuredLensBarcode('Mix 0.50 / 0.25', state), {
+    sheetId: 'mix',
+    sph: '0.50',
+    cyl: '0.25',
+  });
+  assert.deepEqual(parseStructuredLensBarcode('{"s":"minus","r":"plano","c":"0.50"}', state), {
+    sheetId: 'minus',
+    sph: 'plano',
+    cyl: '0.50',
+  });
+});
+
+test('linkBarcodeToLens, resolveBarcodeLookup, barcodeDocId, and backup persistence work end-to-end', () => {
+  let state = createInitialInventory();
+  state = applyQuantityChange(state, 'minus', '1.25', '0.50', '5', 1000).nextData;
+
+  assert.equal(normalizeBarcodeValue(' ٦٢٢١٠٣٤٥٦٧٨٩٠ '), '6221034567890');
+  assert.equal(resolveBarcodeLookup(state, '6221034567890').kind, 'unlinked');
+  assert.match(barcodeDocId('SPH -1.25 / 0.50'), /^[a-zA-Z0-9_-]{1,128}$/);
+
+  const linked = linkBarcodeToLens(state, '6221034567890', 'minus', '1.25', '0.50', 2000);
+  assert.equal(linked.ok, true);
+
+  const matched = resolveBarcodeLookup(linked.nextData, '6221034567890');
+  assert.equal(matched.kind, 'matched');
+  if (matched.kind === 'matched') {
+    assert.equal(matched.source, 'mapping');
+    assert.equal(matched.sheetId, 'minus');
+    assert.equal(matched.sph, '1.25');
+    assert.equal(matched.cyl, '0.50');
+    assert.equal(matched.qty, 5);
+  }
+
+  const restored = parseLegacyOrCurrentBackup(serializeBackup(linked.nextData));
+  assert.equal(restored.barcodes['6221034567890']?.r, '1.25');
+  assert.equal(restored.barcodes['6221034567890']?.c, '0.50');
+});
+
+test('formatFirebaseAuthError detects unauthorized-domain and popup errors', () => {
+  const unauth = formatFirebaseAuthError(
+    { code: 'auth/unauthorized-domain', message: 'Firebase: Error (auth/unauthorized-domain).' },
+    'my-lenses.netlify.app',
+  );
+  assert.equal(unauth.isUnauthorizedDomain, true);
+  assert.equal(unauth.isPopupIssue, false);
+  assert.equal(unauth.domain, 'my-lenses.netlify.app');
+  assert.ok(unauth.message.includes('my-lenses.netlify.app'));
+
+  const blocked = formatFirebaseAuthError(new Error('Firebase: Error (auth/popup-blocked).'));
+  assert.equal(blocked.isUnauthorizedDomain, false);
+  assert.equal(blocked.isPopupIssue, true);
+  assert.equal(blocked.code, 'auth/popup-blocked');
+
+  const closedByUser = formatFirebaseAuthError(
+    new Error('Firebase: Error (auth/popup-closed-by-user).'),
+  );
+  assert.equal(closedByUser.isUnauthorizedDomain, false);
+  assert.equal(closedByUser.isPopupIssue, true);
+  assert.equal(closedByUser.code, 'auth/popup-closed-by-user');
+});
+
 

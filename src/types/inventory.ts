@@ -28,13 +28,52 @@ export interface SaleRecord {
   n: number;
 }
 
+export interface BarcodeMapping {
+  id?: string;
+  code: string;
+  s: SheetId;
+  r: string;
+  c: string;
+  t: number;
+}
+
 export interface InventoryData {
   sheets: Record<SheetId, LensSheet>;
   finished: FinishedLens[];
   sales: SaleRecord[];
   saleMode: boolean;
   lowThresholds: LowThresholds;
+  barcodes: Record<string, BarcodeMapping>;
   _t?: number;
+}
+
+export type BarcodeLookupResult =
+  | {
+      kind: 'matched';
+      source: 'mapping' | 'structured';
+      code: string;
+      sheetId: SheetId;
+      sph: string;
+      cyl: string;
+      qty: number;
+      isFinished: boolean;
+      lowThreshold: number;
+    }
+  | {
+      kind: 'unlinked';
+      code: string;
+    }
+  | {
+      kind: 'invalid';
+      code: string;
+    };
+
+export interface AuthErrorDetails {
+  code: string;
+  isUnauthorizedDomain: boolean;
+  isPopupIssue: boolean;
+  domain: string;
+  message: string;
 }
 
 export interface CellHighlight {

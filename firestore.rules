@@ -118,6 +118,21 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidBarcodeMapping(data, inventoryId) {
+      return data.keys().hasAll(['ownerId', 'code', 'sheetId', 'sph', 'cyl', 'recordedAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'code', 'sheetId', 'sph', 'cyl', 'recordedAtMs', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == inventoryId
+        && data.ownerId == request.auth.uid
+        && data.code is string && data.code.size() >= 1 && data.code.size() <= 128
+        && isValidSheetId(data.sheetId)
+        && isValidPowerStr(data.sph)
+        && isValidPowerStr(data.cyl)
+        && isValidEpochMs(data.recordedAtMs)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // Master Gate helper for subcollections (supports atomic batch creation via getAfter/existsAfter)
     function parentInventoryOwnerAfter(inventoryId) {
       return existsAfter(/databases/$(database)/documents/inventories/$(inventoryId))
@@ -217,6 +232,34 @@ service cloud.firestore {
         allow update: if false;
         allow delete: if isValidId(inventoryId)
           && isValidId(saleId)
+          && isOwner(inventoryId)
+          && existing().ownerId == request.auth.uid
+          && parentInventoryOwnerNow(inventoryId);
+      }
+
+      match /barcodes/{barcodeId} {
+        allow get: if isValidId(inventoryId) && isValidId(barcodeId) && isOwner(inventoryId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isEmailVerified() && inventoryId == request.auth.uid && existing().ownerId == request.auth.uid;
+        allow create: if isEmailVerified()
+          && isValidId(inventoryId)
+          && isValidId(barcodeId)
+          && isValidBarcodeMapping(incoming(), inventoryId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentInventoryOwnerAfter(inventoryId);
+        allow update: if isEmailVerified()
+          && isValidId(inventoryId)
+          && isValidId(barcodeId)
+          && isValidBarcodeMapping(incoming(), inventoryId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().code == existing().code
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && parentInventoryOwnerNow(inventoryId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['sheetId', 'sph', 'cyl', 'recordedAtMs', 'updatedAt']);
+        allow delete: if isValidId(inventoryId)
+          && isValidId(barcodeId)
           && isOwner(inventoryId)
           && existing().ownerId == request.auth.uid
           && parentInventoryOwnerNow(inventoryId);

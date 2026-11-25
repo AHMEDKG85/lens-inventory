@@ -2,20 +2,26 @@ import { useRef, useState } from 'react';
 import {
   CheckCircle2,
   Cloud,
+  Copy,
   Download,
+  ExternalLink,
   LogIn,
   LogOut,
   RefreshCw,
   Upload,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
-import type { SyncStatus } from '../types/inventory';
+import firebaseConfig from '../../firebase-applet-config.json';
+import type { AuthErrorDetails, SyncStatus } from '../types/inventory';
+import { formatFirebaseAuthError } from '../utils/inventoryLogic';
 
 interface CloudSyncViewProps {
   user: User | null;
   syncStatus: SyncStatus;
   syncError: string;
+  initialAuthError?: AuthErrorDetails | null;
   onGoogleSignIn: () => Promise<void>;
+  onGoogleRedirectSignIn: () => Promise<void>;
   onSignOut: () => Promise<void>;
   onPushNow: () => Promise<void>;
   onExportBackup: () => void;
@@ -26,28 +32,88 @@ export function CloudSyncView({
   user,
   syncStatus,
   syncError,
+  initialAuthError,
   onGoogleSignIn,
+  onGoogleRedirectSignIn,
   onSignOut,
   onPushNow,
   onExportBackup,
   onImportBackup,
 }: CloudSyncViewProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<{
+    type: 'ok' | 'err';
+    text: string;
+    authDetails?: AuthErrorDetails;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [copiedDomain, setCopiedDomain] = useState(false);
+
+  const firebaseAuthSettingsUrl = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`;
+  const isEmbeddedIframe =
+    typeof window !== 'undefined' &&
+    (() => {
+      try {
+        return window.self !== window.top;
+      } catch {
+        return true;
+      }
+    })();
+  const currentUrl = typeof window !== 'undefined' ? window.location.href : '';
+
+  const activeFeedback =
+    feedback ??
+    (initialAuthError
+      ? {
+          type: 'err' as const,
+          text: initialAuthError.message,
+          authDetails: initialAuthError,
+        }
+      : null);
 
   const handleSignIn = async () => {
     setBusy(true);
     setFeedback(null);
+    setCopiedDomain(false);
     try {
       await onGoogleSignIn();
     } catch (e) {
+      const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+      const details = formatFirebaseAuthError(e, hostname);
       setFeedback({
         type: 'err',
-        text: e instanceof Error ? e.message : 'تعذر تسجيل الدخول عبر Google',
+        text: details.message,
+        authDetails: details,
       });
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleRedirectSignIn = async () => {
+    setBusy(true);
+    setFeedback(null);
+    setCopiedDomain(false);
+    try {
+      await onGoogleRedirectSignIn();
+    } catch (e) {
+      const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+      const details = formatFirebaseAuthError(e, hostname);
+      setFeedback({
+        type: 'err',
+        text: details.message,
+        authDetails: details,
+      });
+      setBusy(false);
+    }
+  };
+
+  const handleCopyDomain = async (domain: string) => {
+    try {
+      await navigator.clipboard.writeText(domain);
+      setCopiedDomain(true);
+    } catch {
+      setCopiedDomain(false);
     }
   };
 
@@ -114,15 +180,28 @@ export function CloudSyncView({
             <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
               تُحفظ تعديلاتك حاليًا على هذا الجهاز فقط. سجّل الدخول بحساب Google لرفع مخزونك الحالي ومزامنته تلقائيًا عبر جميع أجهزتك.
             </p>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleSignIn}
-              className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white rounded-lg transition-colors"
-            >
-              <LogIn className="w-4 h-4" aria-hidden="true" />
-              <span>تسجيل الدخول بحساب Google</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleSignIn}
+                className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white rounded-lg transition-colors"
+              >
+                <LogIn className="w-4 h-4" aria-hidden="true" />
+                <span>تسجيل الدخول بحساب Google</span>
+              </button>
+
+              {!isEmbeddedIframe && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleRedirectSignIn}
+                  className="inline-flex items-center gap-2 px-3.5 py-2.5 text-sm font-medium border border-slate-200 dark:border-slate-700 hover:border-blue-500 text-slate-700 dark:text-slate-200 rounded-lg transition-colors disabled:opacity-60"
+                >
+                  <span>الدخول عبر إعادة توجيه الصفحة</span>
+                </button>
+              )}
+            </div>
           </div>
         ) : (
           <div className="space-y-4">
@@ -161,21 +240,97 @@ export function CloudSyncView({
           </div>
         )}
 
-        {(syncError || feedback) && (
+        {(syncError || activeFeedback) && (
           <div
-            role={feedback?.type === 'err' || syncError ? 'alert' : 'status'}
-            className={`text-sm p-3 rounded-lg border ${
-              feedback?.type === 'ok' && !syncError
+            role={activeFeedback?.type === 'err' || syncError ? 'alert' : 'status'}
+            className={`text-sm p-3.5 rounded-lg border space-y-2.5 ${
+              activeFeedback?.type === 'ok' && !syncError
                 ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
                 : 'bg-red-50 dark:bg-red-950/50 border-red-200 dark:border-red-800 text-red-800 dark:text-red-200'
             }`}
           >
-            <div className="flex items-center gap-2">
-              {feedback?.type === 'ok' && !syncError && (
-                <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <div className="flex items-start gap-2">
+              {activeFeedback?.type === 'ok' && !syncError && (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
               )}
-              <span>{syncError || feedback?.text}</span>
+              <span>{syncError || activeFeedback?.text}</span>
             </div>
+
+            {activeFeedback?.authDetails?.isUnauthorizedDomain && !syncError && (
+              <div className="pt-2 border-t border-red-200/70 dark:border-red-800/70 space-y-2 text-xs">
+                <p>
+                  لحل هذه المشكلة عند النشر على Netlify أو Vercel: افتح إعدادات المصادقة في Firebase ثم أضف الدومين التالي داخل{' '}
+                  <strong dir="ltr">Authorized domains</strong>:
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <code
+                    dir="ltr"
+                    className="px-2.5 py-1 font-mono bg-white dark:bg-slate-900 border border-red-200 dark:border-red-800 rounded text-slate-900 dark:text-slate-100"
+                  >
+                    {activeFeedback.authDetails.domain}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyDomain(activeFeedback.authDetails!.domain)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 font-medium bg-white dark:bg-slate-900 border border-red-200 dark:border-red-800 rounded hover:bg-red-100/60 dark:hover:bg-red-900/40 transition-colors"
+                  >
+                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{copiedDomain ? 'تم نسخ الدومين' : 'نسخ الدومين'}</span>
+                  </button>
+                  <a
+                    href={firebaseAuthSettingsUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 font-medium bg-blue-600 hover:bg-blue-700 text-white rounded transition-colors"
+                  >
+                    <span>فتح إعدادات Firebase Console</span>
+                    <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                  </a>
+                </div>
+              </div>
+            )}
+
+            {activeFeedback?.authDetails?.isPopupIssue && !syncError && (
+              <div className="pt-2 border-t border-red-200/70 dark:border-red-800/70 space-y-2 text-xs">
+                <p>
+                  يحدث هذا الخطأ عادة عند إغلاق نافذة Google قبل اختيار الحساب، أو على متصفحات الهاتف / المتصفح الداخلي لتطبيقات المحادثة، أو بسبب منع النوافذ المنبثقة.
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleSignIn}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 font-medium bg-white dark:bg-slate-900 border border-red-200 dark:border-red-800 rounded hover:bg-red-100/60 dark:hover:bg-red-900/40 transition-colors disabled:opacity-60"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>إعادة المحاولة</span>
+                  </button>
+                  {!isEmbeddedIframe ? (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={handleRedirectSignIn}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 font-medium bg-blue-600 hover:bg-blue-700 text-white rounded transition-colors disabled:opacity-60"
+                    >
+                      <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>تسجيل الدخول بدون نافذة منبثقة</span>
+                    </button>
+                  ) : (
+                    currentUrl && (
+                      <a
+                        href={currentUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 font-medium bg-blue-600 hover:bg-blue-700 text-white rounded transition-colors"
+                      >
+                        <span>فتح في تبويب مستقل لتسجيل الدخول</span>
+                        <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                      </a>
+                    )
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

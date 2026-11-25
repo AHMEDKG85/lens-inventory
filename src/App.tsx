@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  getRedirectResult,
+  onAuthStateChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import { auth, googleProvider } from './firebase';
 import { CloudSyncView } from './components/CloudSyncView';
 import { FinishedLensesView } from './components/FinishedLensesView';
@@ -10,15 +17,18 @@ import { TopNav } from './components/TopNav';
 import {
   subscribeToCloudInventory,
   syncAxisMutation,
+  syncBarcodeMapping,
   syncClearSales,
   syncDropFinished,
   syncLowThresholds,
   syncQuantityMutation,
+  syncRemoveBarcodeMapping,
   syncReplaceAllToCloud,
   syncRestockFinished,
   syncSaleMode,
 } from './services/cloudSync';
 import type {
+  AuthErrorDetails,
   AxisType,
   CellHighlight,
   FinishedLens,
@@ -30,11 +40,15 @@ import type {
 import {
   addAxisValue,
   applyQuantityChange,
+  barcodeDocId,
   computeLowStockAlerts,
   createInitialInventory,
   finishedDocId,
+  formatFirebaseAuthError,
+  linkBarcodeToLens,
   LOCAL_STORAGE_KEY,
   markLensArrived,
+  normalizeBarcodeValue,
   parseLegacyOrCurrentBackup,
   removeAxisValue,
   sanitizeLowThresholds,
@@ -76,7 +90,9 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('local');
   const [syncError, setSyncError] = useState('');
+  const [authErrorDetails, setAuthErrorDetails] = useState<AuthErrorDetails | null>(null);
 
+  const authInFlightRef = useRef(false);
   const dataRef = useRef(data);
   dataRef.current = data;
 
@@ -117,6 +133,9 @@ export default function App() {
 
       setUser(nextUser);
       setSyncError('');
+      if (nextUser) {
+        setAuthErrorDetails(null);
+      }
 
       if (!nextUser) {
         setSyncStatus('local');
@@ -154,6 +173,14 @@ export default function App() {
           setSyncError(err instanceof Error ? err.message : 'تعذر الاتصال بقاعدة البيانات السحابية');
         }
       }
+    });
+
+    // Complete redirect sign-in flow when returning from Google OAuth redirect
+    void getRedirectResult(auth).catch((err) => {
+      if (cancelled) return;
+      const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+      setAuthErrorDetails(formatFirebaseAuthError(err, hostname));
+      setActiveTab('cloud');
     });
 
     return () => {
@@ -310,6 +337,47 @@ export default function App() {
     [handleQuantityChange],
   );
 
+  const handleSetExactQuantity = useCallback(
+    (sheetId: SheetId, sph: string, cyl: string, nextQty: number) => {
+      handleQuantityChange(sheetId, sph, cyl, String(Math.max(0, Math.floor(nextQty))));
+    },
+    [handleQuantityChange],
+  );
+
+  const handleLinkBarcode = useCallback(
+    (rawCode: string, sheetId: SheetId, sph: string, cyl: string) => {
+      const outcome = linkBarcodeToLens(dataRef.current, rawCode, sheetId, sph, cyl);
+      if (!outcome.ok || !outcome.mapping) {
+        return { ok: false, error: outcome.error };
+      }
+      setData(outcome.nextData);
+      if (user) {
+        const mapping = outcome.mapping;
+        void runCloudTask(() => syncBarcodeMapping(user.uid, mapping));
+      }
+      return { ok: true };
+    },
+    [user, runCloudTask],
+  );
+
+  const handleUnlinkBarcode = useCallback(
+    (rawCode: string) => {
+      const code = normalizeBarcodeValue(rawCode);
+      const existing = dataRef.current.barcodes?.[code];
+      if (!existing) return;
+      const bId = existing.id || barcodeDocId(code);
+      setData((prev) => {
+        const nextBarcodes = { ...prev.barcodes };
+        delete nextBarcodes[code];
+        return { ...prev, barcodes: nextBarcodes, _t: Date.now() };
+      });
+      if (user) {
+        void runCloudTask(() => syncRemoveBarcodeMapping(user.uid, bId));
+      }
+    },
+    [user, runCloudTask],
+  );
+
   const handleClearSales = useCallback(() => {
     const saleIds = dataRef.current.sales
       .map((s) => s.id)
@@ -321,10 +389,29 @@ export default function App() {
   }, [user, runCloudTask]);
 
   const handleGoogleSignIn = useCallback(async () => {
-    await signInWithPopup(auth, googleProvider);
+    if (authInFlightRef.current) return;
+    authInFlightRef.current = true;
+    setAuthErrorDetails(null);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } finally {
+      authInFlightRef.current = false;
+    }
+  }, []);
+
+  const handleGoogleRedirectSignIn = useCallback(async () => {
+    if (authInFlightRef.current) return;
+    authInFlightRef.current = true;
+    setAuthErrorDetails(null);
+    try {
+      await signInWithRedirect(auth, googleProvider);
+    } finally {
+      authInFlightRef.current = false;
+    }
   }, []);
 
   const handleSignOut = useCallback(async () => {
+    setAuthErrorDetails(null);
     await signOut(auth);
   }, []);
 
@@ -337,7 +424,12 @@ export default function App() {
     const saleIds = current.sales
       .map((s) => s.id)
       .filter((id): id is string => typeof id === 'string' && id.length > 0);
-    await runCloudTask(() => syncReplaceAllToCloud(user.uid, current, finishedIds, saleIds));
+    const barcodeIds = Object.values(current.barcodes || {})
+      .map((b) => b.id || barcodeDocId(b.code))
+      .filter(Boolean);
+    await runCloudTask(() =>
+      syncReplaceAllToCloud(user.uid, current, finishedIds, saleIds, barcodeIds),
+    );
   }, [user, runCloudTask]);
 
   const handleExportBackup = useCallback(() => {
@@ -366,8 +458,17 @@ export default function App() {
           const existingSaleIds = prev.sales
             .map((s) => s.id)
             .filter((id): id is string => typeof id === 'string' && id.length > 0);
+          const existingBarcodeIds = Object.values(prev.barcodes || {})
+            .map((b) => b.id || barcodeDocId(b.code))
+            .filter(Boolean);
           await runCloudTask(() =>
-            syncReplaceAllToCloud(user.uid, imported, existingFinishedIds, existingSaleIds),
+            syncReplaceAllToCloud(
+              user.uid,
+              imported,
+              existingFinishedIds,
+              existingSaleIds,
+              existingBarcodeIds,
+            ),
           );
           return { ok: true, message: 'تم استرجاع النسخة الاحتياطية ومزامنتها مع السحابة بنجاح.' };
         }
@@ -437,6 +538,9 @@ export default function App() {
             data={data}
             onJumpToCell={handleJumpToCell}
             onQuickSellOne={handleQuickSellOne}
+            onSetQuantity={handleSetExactQuantity}
+            onLinkBarcode={handleLinkBarcode}
+            onUnlinkBarcode={handleUnlinkBarcode}
           />
         )}
 
@@ -449,7 +553,9 @@ export default function App() {
             user={user}
             syncStatus={syncStatus}
             syncError={syncError}
+            initialAuthError={authErrorDetails}
             onGoogleSignIn={handleGoogleSignIn}
+            onGoogleRedirectSignIn={handleGoogleRedirectSignIn}
             onSignOut={handleSignOut}
             onPushNow={handlePushNow}
             onExportBackup={handleExportBackup}

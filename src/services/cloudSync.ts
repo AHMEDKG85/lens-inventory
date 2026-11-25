@@ -6,6 +6,7 @@ import {
   onSnapshot,
   query,
   serverTimestamp,
+  setDoc,
   updateDoc,
   where,
   writeBatch,
@@ -13,6 +14,7 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import type {
+  BarcodeMapping,
   FinishedLens,
   InventoryData,
   LensSheet,
@@ -21,6 +23,7 @@ import type {
   SheetId,
 } from '../types/inventory';
 import {
+  barcodeDocId,
   createDefaultSheets,
   finishedDocId,
   sanitizeLowThresholds,
@@ -84,10 +87,18 @@ export async function bootstrapInventoryToCloud(uid: string, localData: Inventor
 
     await batch.commit();
 
-    // Write finished and sales items in safe chunks
-    const extraOps: Array<{ type: 'finished' | 'sale'; item: FinishedLens | SaleRecord }> = [
+    // Write finished, sales, and barcode mappings in safe chunks
+    const extraOps: Array<
+      | { type: 'finished'; item: FinishedLens }
+      | { type: 'sale'; item: SaleRecord }
+      | { type: 'barcode'; item: BarcodeMapping }
+    > = [
       ...localData.finished.map((item) => ({ type: 'finished' as const, item })),
       ...localData.sales.map((item) => ({ type: 'sale' as const, item })),
+      ...Object.values(localData.barcodes || {}).map((item) => ({
+        type: 'barcode' as const,
+        item,
+      })),
     ];
 
     for (let i = 0; i < extraOps.length; i += BATCH_CHUNK_LIMIT) {
@@ -95,7 +106,7 @@ export async function bootstrapInventoryToCloud(uid: string, localData: Inventor
       const chunkBatch = writeBatch(db);
       for (const entry of chunk) {
         if (entry.type === 'finished') {
-          const f = entry.item as FinishedLens;
+          const f = entry.item;
           const id = finishedDocId(f.s, f.r, f.c);
           chunkBatch.set(doc(db, 'inventories', uid, 'finished', id), {
             ownerId: uid,
@@ -105,8 +116,8 @@ export async function bootstrapInventoryToCloud(uid: string, localData: Inventor
             recordedAtMs: Number(f.t) || Date.now(),
             createdAt: serverTimestamp(),
           });
-        } else {
-          const s = entry.item as SaleRecord;
+        } else if (entry.type === 'sale') {
+          const s = entry.item;
           const id = makeSafeId('sale');
           chunkBatch.set(doc(db, 'inventories', uid, 'sales', id), {
             ownerId: uid,
@@ -116,6 +127,19 @@ export async function bootstrapInventoryToCloud(uid: string, localData: Inventor
             qty: Math.max(1, Math.min(100000, Math.floor(s.n))),
             recordedAtMs: Number(s.t) || Date.now(),
             createdAt: serverTimestamp(),
+          });
+        } else {
+          const b = entry.item;
+          const id = barcodeDocId(b.code);
+          chunkBatch.set(doc(db, 'inventories', uid, 'barcodes', id), {
+            ownerId: uid,
+            code: b.code.slice(0, 128),
+            sheetId: b.s,
+            sph: b.r.slice(0, 20),
+            cyl: b.c.slice(0, 20),
+            recordedAtMs: Number(b.t) || Date.now(),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
           });
         }
       }
@@ -153,9 +177,10 @@ export async function subscribeToCloudInventory(
   let gotSheets = false;
   let gotFinished = false;
   let gotSales = false;
+  let gotBarcodes = false;
 
   const checkReady = () => {
-    if (gotRoot && gotSheets && gotFinished && gotSales) {
+    if (gotRoot && gotSheets && gotFinished && gotSales && gotBarcodes) {
       callbacks.onReady();
     }
   };
@@ -289,11 +314,49 @@ export async function subscribeToCloudInventory(
     },
   );
 
+  const barcodesPath = `inventories/${uid}/barcodes`;
+  const unsubBarcodes = onSnapshot(
+    query(collection(db, 'inventories', uid, 'barcodes'), where('ownerId', '==', uid)),
+    (snap) => {
+      gotBarcodes = true;
+      const nextBarcodes: Record<string, BarcodeMapping> = {};
+      for (const docSnap of snap.docs) {
+        const d = docSnap.data();
+        const sId = d.sheetId as SheetId;
+        const code = String(d.code || '').trim();
+        if (!code || !SHEET_IDS.includes(sId)) continue;
+        nextBarcodes[code] = {
+          id: docSnap.id,
+          code,
+          s: sId,
+          r: String(d.sph),
+          c: String(d.cyl),
+          t: Number(d.recordedAtMs) || Date.now(),
+        };
+      }
+
+      callbacks.onData((prev) => ({
+        ...prev,
+        barcodes: nextBarcodes,
+        _t: Date.now(),
+      }));
+      checkReady();
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, barcodesPath);
+      } catch (e) {
+        callbacks.onError(e as Error);
+      }
+    },
+  );
+
   return () => {
     unsubRoot();
     unsubSheets();
     unsubFinished();
     unsubSales();
+    unsubBarcodes();
   };
 }
 
@@ -442,11 +505,58 @@ export async function syncClearSales(uid: string, saleIds: string[]): Promise<vo
   }
 }
 
+export async function syncBarcodeMapping(
+  uid: string,
+  mapping: BarcodeMapping,
+): Promise<void> {
+  const bId = mapping.id || barcodeDocId(mapping.code);
+  const path = `inventories/${uid}/barcodes/${bId}`;
+  const ref = doc(db, 'inventories', uid, 'barcodes', bId);
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        sheetId: mapping.s,
+        sph: mapping.r.slice(0, 20),
+        cyl: mapping.c.slice(0, 20),
+        recordedAtMs: Number(mapping.t) || Date.now(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ownerId: uid,
+        code: mapping.code.slice(0, 128),
+        sheetId: mapping.s,
+        sph: mapping.r.slice(0, 20),
+        cyl: mapping.c.slice(0, 20),
+        recordedAtMs: Number(mapping.t) || Date.now(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function syncRemoveBarcodeMapping(
+  uid: string,
+  barcodeId: string,
+): Promise<void> {
+  const path = `inventories/${uid}/barcodes/${barcodeId}`;
+  try {
+    await deleteDoc(doc(db, 'inventories', uid, 'barcodes', barcodeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
 export async function syncReplaceAllToCloud(
   uid: string,
   nextData: InventoryData,
   existingFinishedIds: string[],
   existingSaleIds: string[],
+  existingBarcodeIds: string[] = [],
 ): Promise<void> {
   const path = `inventories/${uid}`;
   try {
@@ -475,10 +585,11 @@ export async function syncReplaceAllToCloud(
     }
     await batch.commit();
 
-    // Delete old finished & sales, then write imported ones
-    const deleteTargets: Array<{ col: 'finished' | 'sales'; id: string }> = [
+    // Delete old finished, sales & barcodes, then write imported ones
+    const deleteTargets: Array<{ col: 'finished' | 'sales' | 'barcodes'; id: string }> = [
       ...existingFinishedIds.map((id) => ({ col: 'finished' as const, id })),
       ...existingSaleIds.map((id) => ({ col: 'sales' as const, id })),
+      ...existingBarcodeIds.map((id) => ({ col: 'barcodes' as const, id })),
     ];
     for (let i = 0; i < deleteTargets.length; i += BATCH_CHUNK_LIMIT) {
       const chunk = deleteTargets.slice(i, i + BATCH_CHUNK_LIMIT);
@@ -489,16 +600,24 @@ export async function syncReplaceAllToCloud(
       await delBatch.commit();
     }
 
-    const createTargets: Array<{ type: 'finished' | 'sale'; item: FinishedLens | SaleRecord }> = [
+    const createTargets: Array<
+      | { type: 'finished'; item: FinishedLens }
+      | { type: 'sale'; item: SaleRecord }
+      | { type: 'barcode'; item: BarcodeMapping }
+    > = [
       ...nextData.finished.map((item) => ({ type: 'finished' as const, item })),
       ...nextData.sales.map((item) => ({ type: 'sale' as const, item })),
+      ...Object.values(nextData.barcodes || {}).map((item) => ({
+        type: 'barcode' as const,
+        item,
+      })),
     ];
     for (let i = 0; i < createTargets.length; i += BATCH_CHUNK_LIMIT) {
       const chunk = createTargets.slice(i, i + BATCH_CHUNK_LIMIT);
       const writeBatchOps = writeBatch(db);
       for (const entry of chunk) {
         if (entry.type === 'finished') {
-          const f = entry.item as FinishedLens;
+          const f = entry.item;
           const id = finishedDocId(f.s, f.r, f.c);
           writeBatchOps.set(doc(db, 'inventories', uid, 'finished', id), {
             ownerId: uid,
@@ -508,8 +627,8 @@ export async function syncReplaceAllToCloud(
             recordedAtMs: Number(f.t) || Date.now(),
             createdAt: serverTimestamp(),
           });
-        } else {
-          const s = entry.item as SaleRecord;
+        } else if (entry.type === 'sale') {
+          const s = entry.item;
           writeBatchOps.set(doc(db, 'inventories', uid, 'sales', makeSafeId('sale')), {
             ownerId: uid,
             sheetId: s.s,
@@ -518,6 +637,19 @@ export async function syncReplaceAllToCloud(
             qty: Math.max(1, Math.min(100000, Math.floor(s.n))),
             recordedAtMs: Number(s.t) || Date.now(),
             createdAt: serverTimestamp(),
+          });
+        } else {
+          const b = entry.item;
+          const id = barcodeDocId(b.code);
+          writeBatchOps.set(doc(db, 'inventories', uid, 'barcodes', id), {
+            ownerId: uid,
+            code: b.code.slice(0, 128),
+            sheetId: b.s,
+            sph: b.r.slice(0, 20),
+            cyl: b.c.slice(0, 20),
+            recordedAtMs: Number(b.t) || Date.now(),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
           });
         }
       }

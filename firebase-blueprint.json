@@ -166,6 +166,58 @@
         }
       },
       "required": ["ownerId", "sheetId", "sph", "cyl", "qty", "recordedAtMs", "createdAt"]
+    },
+    "BarcodeMapping": {
+      "title": "BarcodeMapping",
+      "description": "Maps a commercial or custom barcode string to a specific lens coordinate (sheetId, sph, cyl).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the authenticated owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Normalized barcode string."
+        },
+        "sheetId": {
+          "type": "string",
+          "enum": ["minus", "plus", "mix"],
+          "description": "Sheet identifier."
+        },
+        "sph": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20,
+          "description": "SPH power value."
+        },
+        "cyl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20,
+          "description": "CYL power value."
+        },
+        "recordedAtMs": {
+          "type": "number",
+          "description": "Epoch milliseconds when mapping was saved."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when barcode mapping was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when barcode mapping was updated."
+        }
+      },
+      "required": ["ownerId", "code", "sheetId", "sph", "cyl", "recordedAtMs", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -192,6 +244,12 @@
         "$ref": "#/entities/SaleRecord"
       },
       "description": "Monthly sales ledger for fast/slow moving analytics."
+    },
+    "/inventories/{inventoryId}/barcodes/{barcodeId}": {
+      "schema": {
+        "$ref": "#/entities/BarcodeMapping"
+      },
+      "description": "Barcode-to-lens coordinate mappings for instant camera scanning lookup."
     }
   }
 }
