@@ -4,6 +4,7 @@ import {
   addAxisValue,
   applyQuantityChange,
   barcodeDocId,
+  buildRedirectBlockedAuthError,
   computeDetailedInventoryReport,
   computeLast30DaysSalesTrend,
   computeLowStockAlerts,
@@ -23,6 +24,7 @@ import {
   sanitizeLowThresholds,
   searchLenses,
   serializeBackup,
+  shouldFlagRedirectSessionLost,
 } from './inventoryLogic';
 
 test('normalizePower handles Arabic numerals, decimal separators, and plano', () => {
@@ -281,6 +283,19 @@ test('formatFirebaseAuthError detects unauthorized-domain and popup errors', () 
   assert.equal(closedByUser.isUnauthorizedDomain, false);
   assert.equal(closedByUser.isPopupIssue, true);
   assert.equal(closedByUser.code, 'auth/popup-closed-by-user');
+});
+
+test('shouldFlagRedirectSessionLost detects silent redirect session loss accurately', () => {
+  const now = 1_700_000_000_000;
+  assert.equal(shouldFlagRedirectSessionLost(String(now - 10_000), false, now), true);
+  assert.equal(shouldFlagRedirectSessionLost(String(now - 10_000), true, now), false);
+  assert.equal(shouldFlagRedirectSessionLost(null, false, now), false);
+  assert.equal(shouldFlagRedirectSessionLost(String(now - 10 * 60_000), false, now), false);
+
+  const err = buildRedirectBlockedAuthError('lenses.netlify.app');
+  assert.equal(err.isRedirectStorageBlocked, true);
+  assert.equal(err.isPopupIssue, true);
+  assert.equal(err.domain, 'lenses.netlify.app');
 });
 
 

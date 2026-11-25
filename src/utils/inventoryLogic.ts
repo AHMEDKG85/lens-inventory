@@ -684,6 +684,33 @@ export function formatFirebaseAuthError(
   };
 }
 
+export const PENDING_REDIRECT_AUTH_KEY = 'lens_pending_redirect_auth';
+const REDIRECT_PENDING_TTL_MS = 5 * 60 * 1000;
+
+export function shouldFlagRedirectSessionLost(
+  pendingTimestampRaw: string | null,
+  hasUser: boolean,
+  nowMs = Date.now(),
+): boolean {
+  if (hasUser || !pendingTimestampRaw) return false;
+  const startedAt = Number(pendingTimestampRaw);
+  if (!Number.isFinite(startedAt) || startedAt <= 0) return false;
+  return nowMs - startedAt <= REDIRECT_PENDING_TTL_MS && startedAt <= nowMs + 60_000;
+}
+
+export function buildRedirectBlockedAuthError(currentHostname = ''): AuthErrorDetails {
+  const domain = currentHostname.trim() || 'localhost';
+  return {
+    code: 'auth/redirect-storage-blocked',
+    isUnauthorizedDomain: false,
+    isPopupIssue: true,
+    isRedirectStorageBlocked: true,
+    domain,
+    message:
+      'تم إتمام تسجيل الدخول في Google لكن المتصفح حظر استلام الجلسة بعد إعادة التوجيه (بسبب حظر تخزين الطرف الثالث). استخدم تسجيل الدخول عبر النافذة المنبثقة بدلاً من إعادة التوجيه.',
+  };
+}
+
 export function computeLowStockAlerts(data: InventoryData): LowStockAlertItem[] {
   const thresholds = sanitizeLowThresholds(data.lowThresholds);
   const alerts: LowStockAlertItem[] = [];

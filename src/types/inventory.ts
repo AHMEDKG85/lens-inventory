@@ -72,6 +72,7 @@ export interface AuthErrorDetails {
   code: string;
   isUnauthorizedDomain: boolean;
   isPopupIssue: boolean;
+  isRedirectStorageBlocked?: boolean;
   domain: string;
   message: string;
 }

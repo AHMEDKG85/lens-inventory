@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  browserPopupRedirectResolver,
   getRedirectResult,
   onAuthStateChanged,
   signInWithPopup,
@@ -41,6 +42,7 @@ import {
   addAxisValue,
   applyQuantityChange,
   barcodeDocId,
+  buildRedirectBlockedAuthError,
   computeLowStockAlerts,
   createInitialInventory,
   finishedDocId,
@@ -50,9 +52,11 @@ import {
   markLensArrived,
   normalizeBarcodeValue,
   parseLegacyOrCurrentBackup,
+  PENDING_REDIRECT_AUTH_KEY,
   removeAxisValue,
   sanitizeLowThresholds,
   serializeBackup,
+  shouldFlagRedirectSessionLost,
   THEME_STORAGE_KEY,
 } from './utils/inventoryLogic';
 
@@ -176,12 +180,41 @@ export default function App() {
     });
 
     // Complete redirect sign-in flow when returning from Google OAuth redirect
-    void getRedirectResult(auth).catch((err) => {
-      if (cancelled) return;
-      const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
-      setAuthErrorDetails(formatFirebaseAuthError(err, hostname));
-      setActiveTab('cloud');
-    });
+    void getRedirectResult(auth, browserPopupRedirectResolver)
+      .then((cred) => {
+        if (cancelled) return;
+        let pendingRaw: string | null = null;
+        try {
+          pendingRaw = sessionStorage.getItem(PENDING_REDIRECT_AUTH_KEY);
+          sessionStorage.removeItem(PENDING_REDIRECT_AUTH_KEY);
+        } catch {
+          // Ignore storage read errors
+        }
+
+        if (cred?.user) {
+          setUser(cred.user);
+          setAuthErrorDetails(null);
+          setActiveTab('cloud');
+          return;
+        }
+
+        if (shouldFlagRedirectSessionLost(pendingRaw, Boolean(auth.currentUser))) {
+          const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+          setAuthErrorDetails(buildRedirectBlockedAuthError(hostname));
+          setActiveTab('cloud');
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        try {
+          sessionStorage.removeItem(PENDING_REDIRECT_AUTH_KEY);
+        } catch {
+          // Ignore storage errors
+        }
+        const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+        setAuthErrorDetails(formatFirebaseAuthError(err, hostname));
+        setActiveTab('cloud');
+      });
 
     return () => {
       cancelled = true;
@@ -393,7 +426,15 @@ export default function App() {
     authInFlightRef.current = true;
     setAuthErrorDetails(null);
     try {
-      await signInWithPopup(auth, googleProvider);
+      try {
+        sessionStorage.removeItem(PENDING_REDIRECT_AUTH_KEY);
+      } catch {
+        // Ignore storage errors
+      }
+      const cred = await signInWithPopup(auth, googleProvider, browserPopupRedirectResolver);
+      if (cred?.user) {
+        setUser(cred.user);
+      }
     } finally {
       authInFlightRef.current = false;
     }
@@ -404,7 +445,12 @@ export default function App() {
     authInFlightRef.current = true;
     setAuthErrorDetails(null);
     try {
-      await signInWithRedirect(auth, googleProvider);
+      try {
+        sessionStorage.setItem(PENDING_REDIRECT_AUTH_KEY, String(Date.now()));
+      } catch {
+        // Ignore storage errors
+      }
+      await signInWithRedirect(auth, googleProvider, browserPopupRedirectResolver);
     } finally {
       authInFlightRef.current = false;
     }

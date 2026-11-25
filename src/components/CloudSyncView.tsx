@@ -190,17 +190,6 @@ export function CloudSyncView({
                 <LogIn className="w-4 h-4" aria-hidden="true" />
                 <span>تسجيل الدخول بحساب Google</span>
               </button>
-
-              {!isEmbeddedIframe && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={handleRedirectSignIn}
-                  className="inline-flex items-center gap-2 px-3.5 py-2.5 text-sm font-medium border border-slate-200 dark:border-slate-700 hover:border-blue-500 text-slate-700 dark:text-slate-200 rounded-lg transition-colors disabled:opacity-60"
-                >
-                  <span>الدخول عبر إعادة توجيه الصفحة</span>
-                </button>
-              )}
             </div>
           </div>
         ) : (
@@ -292,40 +281,49 @@ export function CloudSyncView({
 
             {activeFeedback?.authDetails?.isPopupIssue && !syncError && (
               <div className="pt-2 border-t border-red-200/70 dark:border-red-800/70 space-y-2 text-xs">
-                <p>
-                  يحدث هذا الخطأ عادة عند إغلاق نافذة Google قبل اختيار الحساب، أو على متصفحات الهاتف / المتصفح الداخلي لتطبيقات المحادثة، أو بسبب منع النوافذ المنبثقة.
-                </p>
+                {activeFeedback.authDetails.isRedirectStorageBlocked ? (
+                  <p>
+                    عند استخدام إعادة التوجيه، تمنع متصفحات Chrome وSafari الحديثة نقل جلسة الدخول من نطاق Firebase إلى نطاق الموقع. استخدم{' '}
+                    <strong>تسجيل الدخول بالنافذة المنبثقة</strong> بدلاً من إعادة التوجيه (واسمح بالنوافذ المنبثقة للموقع).
+                  </p>
+                ) : (
+                  <p>
+                    يحدث هذا الخطأ عند إغلاق نافذة Google قبل إتمام الدخول، أو عند فتح الموقع من داخل متصفح تطبيقات المحادثة، أو بسبب منع النوافذ المنبثقة.
+                  </p>
+                )}
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     disabled={busy}
                     onClick={handleSignIn}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 font-medium bg-white dark:bg-slate-900 border border-red-200 dark:border-red-800 rounded hover:bg-red-100/60 dark:hover:bg-red-900/40 transition-colors disabled:opacity-60"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 font-medium bg-blue-600 hover:bg-blue-700 text-white rounded transition-colors disabled:opacity-60"
                   >
                     <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>إعادة المحاولة</span>
+                    <span>تسجيل الدخول بالنافذة المنبثقة</span>
                   </button>
-                  {!isEmbeddedIframe ? (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={handleRedirectSignIn}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 font-medium bg-blue-600 hover:bg-blue-700 text-white rounded transition-colors disabled:opacity-60"
-                    >
-                      <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>تسجيل الدخول بدون نافذة منبثقة</span>
-                    </button>
-                  ) : (
+                  {isEmbeddedIframe ? (
                     currentUrl && (
                       <a
                         href={currentUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 px-2.5 py-1 font-medium bg-blue-600 hover:bg-blue-700 text-white rounded transition-colors"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 font-medium bg-white dark:bg-slate-900 border border-red-200 dark:border-red-800 rounded hover:bg-red-100/60 dark:hover:bg-red-900/40 transition-colors"
                       >
                         <span>فتح في تبويب مستقل لتسجيل الدخول</span>
                         <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
                       </a>
+                    )
+                  ) : (
+                    !activeFeedback.authDetails.isRedirectStorageBlocked && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={handleRedirectSignIn}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 font-medium bg-white dark:bg-slate-900 border border-red-200 dark:border-red-800 rounded hover:bg-red-100/60 dark:hover:bg-red-900/40 transition-colors disabled:opacity-60"
+                      >
+                        <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>تجربة إعادة التوجيه</span>
+                      </button>
                     )
                   )}
                 </div>
