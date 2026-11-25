@@ -9,16 +9,20 @@ import {
   LogOut,
   RefreshCw,
   Upload,
+  WifiOff,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 import type { AuthErrorDetails, SyncStatus } from '../types/inventory';
-import { formatFirebaseAuthError } from '../utils/inventoryLogic';
+import { formatFirebaseAuthError, type PendingSyncState } from '../utils/inventoryLogic';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface CloudSyncViewProps {
   user: User | null;
   syncStatus: SyncStatus;
   syncError: string;
+  isOnline: boolean;
+  pendingSync: PendingSyncState;
   initialAuthError?: AuthErrorDetails | null;
   onGoogleSignIn: () => Promise<void>;
   onGoogleRedirectSignIn: () => Promise<void>;
@@ -32,6 +36,8 @@ export function CloudSyncView({
   user,
   syncStatus,
   syncError,
+  isOnline,
+  pendingSync,
   initialAuthError,
   onGoogleSignIn,
   onGoogleRedirectSignIn,
@@ -122,7 +128,12 @@ export function CloudSyncView({
     setFeedback(null);
     try {
       await onPushNow();
-      setFeedback({ type: 'ok', text: 'تم تحديث السحابة ومزامنة جميع البيانات بنجاح.' });
+      setFeedback({
+        type: 'ok',
+        text: isOnline
+          ? 'تم تحديث السحابة ومزامنة جميع البيانات بنجاح.'
+          : 'البيانات محفوظة محليًا الآن وستتم مزامنتها تلقائيًا فور عودة الإنترنت.',
+      });
     } catch (e) {
       setFeedback({
         type: 'err',
@@ -158,22 +169,50 @@ export function CloudSyncView({
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <Cloud
-              className={`w-5 h-5 ${
-                user ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'
-              }`}
-              aria-hidden="true"
-            />
+            {!isOnline ? (
+              <WifiOff className="w-5 h-5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+            ) : (
+              <Cloud
+                className={`w-5 h-5 ${
+                  user ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'
+                }`}
+                aria-hidden="true"
+              />
+            )}
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              {user ? 'متصل ومتزامن لحظيًا' : 'الوضع المحلي (غير متصل بالسحابة)'}
+              {!isOnline
+                ? 'وضع الأوفلاين (محفوظ محليًا)'
+                : user
+                  ? 'متصل ومتزامن لحظيًا'
+                  : 'الوضع المحلي (غير متصل بالسحابة)'}
             </h2>
           </div>
           {user && (
-            <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
-              {syncStatus === 'syncing' ? 'جاري المزامنة...' : 'مفعّل'}
+            <span
+              className={`text-xs font-medium ${
+                !isOnline || syncStatus === 'pending'
+                  ? 'text-amber-700 dark:text-amber-400'
+                  : 'text-emerald-700 dark:text-emerald-400'
+              }`}
+            >
+              {!isOnline
+                ? pendingSync.pending
+                  ? `بانتظار الإنترنت (${pendingSync.changesCount} تعديل)`
+                  : 'يعمل أوفلاين'
+                : syncStatus === 'syncing' || syncStatus === 'connecting'
+                  ? 'جاري المزامنة...'
+                  : syncStatus === 'pending'
+                    ? 'جاري مزامنة الأوفلاين...'
+                    : 'مفعّل'}
             </span>
           )}
         </div>
+
+        {!isOnline && (
+          <div className="text-xs sm:text-sm p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 leading-relaxed">
+            الإنترنت غير متصل حاليًا. يمكنك متابعة البيع وتعديل الكميات ومسح الباركود بشكل طبيعي، وسيُحفظ كل شيء على الجهاز ويتم رفعه تلقائيًا بمجرد عودة الإنترنت.
+          </div>
+        )}
 
         {!user ? (
           <div className="space-y-4">
@@ -183,13 +222,14 @@ export function CloudSyncView({
             <div className="flex flex-wrap items-center gap-2.5">
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || !isOnline}
                 onClick={handleSignIn}
                 className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white rounded-lg transition-colors"
               >
                 <LogIn className="w-4 h-4" aria-hidden="true" />
-                <span>تسجيل الدخول بحساب Google</span>
+                <span>{isOnline ? 'تسجيل الدخول بحساب Google' : 'تسجيل الدخول يتطلب إنترنت'}</span>
               </button>
+              <PWAInstallButton variant="card" />
             </div>
           </div>
         ) : (
@@ -202,19 +242,19 @@ export function CloudSyncView({
                 </strong>
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                أي تعديل في الكميات أو العدسات الخلصانة أو المبيعات يُحفظ تلقائيًا ويظهر على باقي الأجهزة فورًا.
+                أي تعديل في الكميات أو العدسات الخلصانة أو المبيعات يُحفظ تلقائيًا محليًا وعلى السحابة فور توفر الإنترنت.
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || !isOnline}
                 onClick={handlePush}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white rounded-lg transition-colors"
               >
                 <RefreshCw className={`w-4 h-4 ${busy ? 'animate-spin' : ''}`} aria-hidden="true" />
-                <span>مزامنة الآن</span>
+                <span>{isOnline ? 'مزامنة الآن' : 'سيتم التزامن تلقائيًا'}</span>
               </button>
               <button
                 type="button"
@@ -225,6 +265,7 @@ export function CloudSyncView({
                 <LogOut className="w-4 h-4" aria-hidden="true" />
                 <span>تسجيل الخروج</span>
               </button>
+              <PWAInstallButton variant="card" />
             </div>
           </div>
         )}

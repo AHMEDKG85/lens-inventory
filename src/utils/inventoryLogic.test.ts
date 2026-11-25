@@ -13,17 +13,20 @@ import {
   finishedDocId,
   formatFirebaseAuthError,
   groupFinishedLensesBySheet,
+  isOfflineOrNetworkError,
   linkBarcodeToLens,
   markLensArrived,
   normalizeBarcodeValue,
   normalizePower,
   parseLegacyOrCurrentBackup,
+  parsePendingSyncState,
   parseStructuredLensBarcode,
   removeAxisValue,
   resolveBarcodeLookup,
   sanitizeLowThresholds,
   searchLenses,
   serializeBackup,
+  serializePendingSyncState,
   shouldFlagRedirectSessionLost,
 } from './inventoryLogic';
 
@@ -296,6 +299,30 @@ test('shouldFlagRedirectSessionLost detects silent redirect session loss accurat
   assert.equal(err.isRedirectStorageBlocked, true);
   assert.equal(err.isPopupIssue, true);
   assert.equal(err.domain, 'lenses.netlify.app');
+});
+
+test('pending offline sync state round-trips and detects offline/network errors', () => {
+  const serialized = serializePendingSyncState({
+    pending: true,
+    uid: 'user-123',
+    updatedAt: 123456,
+    changesCount: 4,
+  });
+  const parsed = parsePendingSyncState(serialized);
+  assert.equal(parsed.pending, true);
+  assert.equal(parsed.uid, 'user-123');
+  assert.equal(parsed.changesCount, 4);
+
+  const fallback = parsePendingSyncState('{broken');
+  assert.equal(fallback.pending, false);
+  assert.equal(fallback.changesCount, 0);
+
+  assert.equal(
+    isOfflineOrNetworkError(new Error('Failed to get document because the client is offline.')),
+    true,
+  );
+  assert.equal(isOfflineOrNetworkError({ code: 'unavailable' }), true);
+  assert.equal(isOfflineOrNetworkError(new Error('Missing or insufficient permissions')), false);
 });
 
 

@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   onSnapshot,
   query,
   serverTimestamp,
@@ -407,6 +408,40 @@ export async function syncQuantityMutation(
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function pushLocalInventoryToCloud(
+  uid: string,
+  localData: InventoryData,
+): Promise<void> {
+  const rootPath = `inventories/${uid}`;
+  try {
+    const existingRoot = await getDoc(doc(db, 'inventories', uid));
+    if (!existingRoot.exists()) {
+      await bootstrapInventoryToCloud(uid, localData);
+      return;
+    }
+
+    const [finishedSnap, salesSnap, barcodesSnap] = await Promise.all([
+      getDocs(query(collection(db, 'inventories', uid, 'finished'), where('ownerId', '==', uid))),
+      getDocs(query(collection(db, 'inventories', uid, 'sales'), where('ownerId', '==', uid))),
+      getDocs(query(collection(db, 'inventories', uid, 'barcodes'), where('ownerId', '==', uid))),
+    ]);
+
+    const existingFinishedIds = finishedSnap.docs.map((d) => d.id);
+    const existingSaleIds = salesSnap.docs.map((d) => d.id);
+    const existingBarcodeIds = barcodesSnap.docs.map((d) => d.id);
+
+    await syncReplaceAllToCloud(
+      uid,
+      localData,
+      existingFinishedIds,
+      existingSaleIds,
+      existingBarcodeIds,
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, rootPath);
   }
 }
 

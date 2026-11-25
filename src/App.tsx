@@ -8,6 +8,7 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
+import { CheckCircle2, WifiOff } from 'lucide-react';
 import { auth, googleProvider } from './firebase';
 import { CloudSyncView } from './components/CloudSyncView';
 import { FinishedLensesView } from './components/FinishedLensesView';
@@ -15,7 +16,9 @@ import { MonthlyStatsView } from './components/MonthlyStatsView';
 import { SearchLensesView } from './components/SearchLensesView';
 import { SheetMatrixView } from './components/SheetMatrixView';
 import { TopNav } from './components/TopNav';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
+  pushLocalInventoryToCloud,
   subscribeToCloudInventory,
   syncAxisMutation,
   syncBarcodeMapping,
@@ -24,7 +27,6 @@ import {
   syncLowThresholds,
   syncQuantityMutation,
   syncRemoveBarcodeMapping,
-  syncReplaceAllToCloud,
   syncRestockFinished,
   syncSaleMode,
 } from './services/cloudSync';
@@ -47,15 +49,20 @@ import {
   createInitialInventory,
   finishedDocId,
   formatFirebaseAuthError,
+  isOfflineOrNetworkError,
   linkBarcodeToLens,
   LOCAL_STORAGE_KEY,
   markLensArrived,
   normalizeBarcodeValue,
   parseLegacyOrCurrentBackup,
+  parsePendingSyncState,
   PENDING_REDIRECT_AUTH_KEY,
+  PENDING_SYNC_STORAGE_KEY,
+  type PendingSyncState,
   removeAxisValue,
   sanitizeLowThresholds,
   serializeBackup,
+  serializePendingSyncState,
   shouldFlagRedirectSessionLost,
   THEME_STORAGE_KEY,
 } from './utils/inventoryLogic';
@@ -85,18 +92,34 @@ function loadInitialTheme(): 'light' | 'dark' {
   return 'light';
 }
 
+function loadInitialPendingSync(): PendingSyncState {
+  try {
+    return parsePendingSyncState(localStorage.getItem(PENDING_SYNC_STORAGE_KEY));
+  } catch {
+    return { pending: false, uid: null, updatedAt: 0, changesCount: 0 };
+  }
+}
+
 export default function App() {
   const [data, setData] = useState<InventoryData>(loadInitialData);
   const [activeTab, setActiveTab] = useState<TabId>('minus');
   const [theme, setTheme] = useState<'light' | 'dark'>(loadInitialTheme);
   const [highlight, setHighlight] = useState<CellHighlight | null>(null);
 
+  const isOnline = useOnlineStatus();
   const [user, setUser] = useState<User | null>(null);
-  const [syncStatus, setSyncStatus] = useState<SyncStatus>('local');
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(() =>
+    typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'local',
+  );
   const [syncError, setSyncError] = useState('');
   const [authErrorDetails, setAuthErrorDetails] = useState<AuthErrorDetails | null>(null);
+  const [pendingSync, setPendingSync] = useState<PendingSyncState>(loadInitialPendingSync);
+  const [autoSyncedBanner, setAutoSyncedBanner] = useState(false);
 
   const authInFlightRef = useRef(false);
+  const autoSyncingRef = useRef(false);
+  const pendingSyncRef = useRef(pendingSync);
+  pendingSyncRef.current = pendingSync;
   const dataRef = useRef(data);
   dataRef.current = data;
 
@@ -124,58 +147,45 @@ export default function App() {
     }
   }, [data]);
 
-  // Firebase Auth & Real-time Firestore Subscription
+  // Persist pending offline sync state
   useEffect(() => {
-    let unsubFirestore: (() => void) | null = null;
+    try {
+      localStorage.setItem(PENDING_SYNC_STORAGE_KEY, serializePendingSyncState(pendingSync));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [pendingSync]);
+
+  // Auto-hide auto-synced confirmation toast
+  useEffect(() => {
+    if (!autoSyncedBanner) return;
+    const timer = window.setTimeout(() => setAutoSyncedBanner(false), 5000);
+    return () => window.clearTimeout(timer);
+  }, [autoSyncedBanner]);
+
+  const markOfflinePending = useCallback((uid: string) => {
+    setPendingSync((prev) => ({
+      pending: true,
+      uid,
+      updatedAt: Date.now(),
+      changesCount: (prev.uid === uid || !prev.uid ? prev.changesCount : 0) + 1,
+    }));
+  }, []);
+
+  const clearOfflinePending = useCallback(() => {
+    setPendingSync({ pending: false, uid: null, updatedAt: 0, changesCount: 0 });
+  }, []);
+
+  // Firebase Auth listener & redirect completion
+  useEffect(() => {
     let cancelled = false;
 
-    const unsubAuth = onAuthStateChanged(auth, async (nextUser) => {
-      if (unsubFirestore) {
-        unsubFirestore();
-        unsubFirestore = null;
-      }
-
+    const unsubAuth = onAuthStateChanged(auth, (nextUser) => {
+      if (cancelled) return;
       setUser(nextUser);
       setSyncError('');
       if (nextUser) {
         setAuthErrorDetails(null);
-      }
-
-      if (!nextUser) {
-        setSyncStatus('local');
-        return;
-      }
-
-      setSyncStatus('connecting');
-      try {
-        const unsub = await subscribeToCloudInventory(nextUser.uid, dataRef.current, {
-          onData: (updater) => {
-            if (!cancelled) {
-              setData((prev) => updater(prev));
-            }
-          },
-          onReady: () => {
-            if (!cancelled) {
-              setSyncStatus('synced');
-            }
-          },
-          onError: (err) => {
-            if (!cancelled) {
-              setSyncStatus('error');
-              setSyncError(err.message);
-            }
-          },
-        });
-        if (cancelled) {
-          unsub();
-        } else {
-          unsubFirestore = unsub;
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setSyncStatus('error');
-          setSyncError(err instanceof Error ? err.message : 'تعذر الاتصال بقاعدة البيانات السحابية');
-        }
       }
     });
 
@@ -219,21 +229,139 @@ export default function App() {
     return () => {
       cancelled = true;
       unsubAuth();
-      if (unsubFirestore) unsubFirestore();
     };
   }, []);
 
-  const runCloudTask = useCallback(async (task: () => Promise<void>) => {
-    setSyncStatus('syncing');
-    setSyncError('');
-    try {
-      await task();
-      setSyncStatus('synced');
-    } catch (err) {
-      setSyncStatus('error');
-      setSyncError(err instanceof Error ? err.message : 'فشلت المزامنة السحابية');
+  // Real-time Firestore Subscription + Automatic Reconnect Sync
+  useEffect(() => {
+    let unsubFirestore: (() => void) | null = null;
+    let cancelled = false;
+
+    if (!user) {
+      setSyncStatus(isOnline ? 'local' : 'offline');
+      return () => {
+        cancelled = true;
+      };
     }
-  }, []);
+
+    if (!isOnline) {
+      setSyncError('');
+      setSyncStatus(pendingSyncRef.current.pending ? 'pending' : 'offline');
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const connectAndSync = async () => {
+      setSyncError('');
+      const hasPendingForUser =
+        pendingSyncRef.current.pending &&
+        (!pendingSyncRef.current.uid || pendingSyncRef.current.uid === user.uid);
+
+      if (hasPendingForUser && !autoSyncingRef.current) {
+        autoSyncingRef.current = true;
+        setSyncStatus('syncing');
+        try {
+          await pushLocalInventoryToCloud(user.uid, dataRef.current);
+          if (cancelled) return;
+          clearOfflinePending();
+          setAutoSyncedBanner(true);
+        } catch (err) {
+          if (cancelled) return;
+          if (!navigator.onLine || isOfflineOrNetworkError(err)) {
+            setSyncStatus('pending');
+            return;
+          }
+          setSyncStatus('error');
+          setSyncError(err instanceof Error ? err.message : 'تعذر مزامنة التعديلات المعلقة');
+          return;
+        } finally {
+          autoSyncingRef.current = false;
+        }
+      } else {
+        setSyncStatus('connecting');
+      }
+
+      if (cancelled) return;
+
+      try {
+        const unsub = await subscribeToCloudInventory(user.uid, dataRef.current, {
+          onData: (updater) => {
+            if (!cancelled && !pendingSyncRef.current.pending) {
+              setData((prev) => updater(prev));
+            }
+          },
+          onReady: () => {
+            if (!cancelled) {
+              setSyncStatus(pendingSyncRef.current.pending ? 'pending' : 'synced');
+            }
+          },
+          onError: (err) => {
+            if (!cancelled) {
+              if (!navigator.onLine || isOfflineOrNetworkError(err)) {
+                setSyncStatus(pendingSyncRef.current.pending ? 'pending' : 'offline');
+                setSyncError('');
+              } else {
+                setSyncStatus('error');
+                setSyncError(err.message);
+              }
+            }
+          },
+        });
+        if (cancelled) {
+          unsub();
+        } else {
+          unsubFirestore = unsub;
+        }
+      } catch (err) {
+        if (!cancelled) {
+          if (!navigator.onLine || isOfflineOrNetworkError(err)) {
+            setSyncStatus(pendingSyncRef.current.pending ? 'pending' : 'offline');
+            setSyncError('');
+          } else {
+            setSyncStatus('error');
+            setSyncError(err instanceof Error ? err.message : 'تعذر الاتصال بقاعدة البيانات السحابية');
+          }
+        }
+      }
+    };
+
+    void connectAndSync();
+
+    return () => {
+      cancelled = true;
+      if (unsubFirestore) unsubFirestore();
+    };
+  }, [user, isOnline, clearOfflinePending]);
+
+  const runCloudTask = useCallback(
+    async (task: () => Promise<void>) => {
+      if (!user) return;
+      if (!isOnline || pendingSyncRef.current.pending) {
+        markOfflinePending(user.uid);
+        setSyncStatus('pending');
+        setSyncError('');
+        return;
+      }
+
+      setSyncStatus('syncing');
+      setSyncError('');
+      try {
+        await task();
+        setSyncStatus('synced');
+      } catch (err) {
+        if (!navigator.onLine || isOfflineOrNetworkError(err)) {
+          markOfflinePending(user.uid);
+          setSyncStatus('pending');
+          setSyncError('');
+          return;
+        }
+        setSyncStatus('error');
+        setSyncError(err instanceof Error ? err.message : 'فشلت المزامنة السحابية');
+      }
+    },
+    [user, isOnline, markOfflinePending],
+  );
 
   const handleQuantityChange = useCallback(
     (sheetId: SheetId, sph: string, cyl: string, rawVal: string) => {
@@ -458,25 +586,36 @@ export default function App() {
 
   const handleSignOut = useCallback(async () => {
     setAuthErrorDetails(null);
+    clearOfflinePending();
     await signOut(auth);
-  }, []);
+  }, [clearOfflinePending]);
 
   const handlePushNow = useCallback(async () => {
     if (!user) return;
-    const current = dataRef.current;
-    const finishedIds = current.finished
-      .map((f) => f.id || finishedDocId(f.s, f.r, f.c))
-      .filter(Boolean);
-    const saleIds = current.sales
-      .map((s) => s.id)
-      .filter((id): id is string => typeof id === 'string' && id.length > 0);
-    const barcodeIds = Object.values(current.barcodes || {})
-      .map((b) => b.id || barcodeDocId(b.code))
-      .filter(Boolean);
-    await runCloudTask(() =>
-      syncReplaceAllToCloud(user.uid, current, finishedIds, saleIds, barcodeIds),
-    );
-  }, [user, runCloudTask]);
+    if (!isOnline) {
+      markOfflinePending(user.uid);
+      setSyncStatus('pending');
+      return;
+    }
+    setSyncStatus('syncing');
+    setSyncError('');
+    try {
+      await pushLocalInventoryToCloud(user.uid, dataRef.current);
+      clearOfflinePending();
+      setSyncStatus('synced');
+    } catch (err) {
+      if (!navigator.onLine || isOfflineOrNetworkError(err)) {
+        markOfflinePending(user.uid);
+        setSyncStatus('pending');
+        setSyncError('');
+        return;
+      }
+      setSyncStatus('error');
+      const msg = err instanceof Error ? err.message : 'فشلت المزامنة السحابية';
+      setSyncError(msg);
+      throw err;
+    }
+  }, [user, isOnline, markOfflinePending, clearOfflinePending]);
 
   const handleExportBackup = useCallback(() => {
     const json = serializeBackup(dataRef.current);
@@ -494,29 +633,36 @@ export default function App() {
       try {
         const text = await file.text();
         const imported = parseLegacyOrCurrentBackup(text);
-        const prev = dataRef.current;
         setData(imported);
 
         if (user) {
-          const existingFinishedIds = prev.finished
-            .map((f) => f.id || finishedDocId(f.s, f.r, f.c))
-            .filter(Boolean);
-          const existingSaleIds = prev.sales
-            .map((s) => s.id)
-            .filter((id): id is string => typeof id === 'string' && id.length > 0);
-          const existingBarcodeIds = Object.values(prev.barcodes || {})
-            .map((b) => b.id || barcodeDocId(b.code))
-            .filter(Boolean);
-          await runCloudTask(() =>
-            syncReplaceAllToCloud(
-              user.uid,
-              imported,
-              existingFinishedIds,
-              existingSaleIds,
-              existingBarcodeIds,
-            ),
-          );
-          return { ok: true, message: 'تم استرجاع النسخة الاحتياطية ومزامنتها مع السحابة بنجاح.' };
+          if (!isOnline) {
+            markOfflinePending(user.uid);
+            setSyncStatus('pending');
+            return {
+              ok: true,
+              message: 'تم استرجاع النسخة محليًا وستتم مزامنتها تلقائيًا عند عودة الإنترنت.',
+            };
+          }
+          setSyncStatus('syncing');
+          setSyncError('');
+          try {
+            await pushLocalInventoryToCloud(user.uid, imported);
+            clearOfflinePending();
+            setSyncStatus('synced');
+            return { ok: true, message: 'تم استرجاع النسخة الاحتياطية ومزامنتها مع السحابة بنجاح.' };
+          } catch (err) {
+            if (!navigator.onLine || isOfflineOrNetworkError(err)) {
+              markOfflinePending(user.uid);
+              setSyncStatus('pending');
+              return {
+                ok: true,
+                message: 'تم استرجاع النسخة محليًا وستتم مزامنتها تلقائيًا عند عودة الإنترنت.',
+              };
+            }
+            setSyncStatus('error');
+            throw err;
+          }
         }
         return { ok: true, message: 'تم استرجاع النسخة الاحتياطية بنجاح على هذا الجهاز.' };
       } catch (err) {
@@ -526,7 +672,7 @@ export default function App() {
         };
       }
     },
-    [user, runCloudTask],
+    [user, isOnline, markOfflinePending, clearOfflinePending],
   );
 
   const lowStockAlerts = useMemo(() => computeLowStockAlerts(data), [data]);
@@ -547,6 +693,8 @@ export default function App() {
         onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
         user={user}
         syncStatus={syncStatus}
+        isOnline={isOnline}
+        pendingChangesCount={pendingSync.pending ? pendingSync.changesCount : 0}
       />
 
       <main className="max-w-[1440px] mx-auto px-3 sm:px-6 py-4 sm:py-6 print:max-w-none print:px-0 print:py-0">
@@ -599,6 +747,8 @@ export default function App() {
             user={user}
             syncStatus={syncStatus}
             syncError={syncError}
+            isOnline={isOnline}
+            pendingSync={pendingSync}
             initialAuthError={authErrorDetails}
             onGoogleSignIn={handleGoogleSignIn}
             onGoogleRedirectSignIn={handleGoogleRedirectSignIn}
@@ -609,6 +759,33 @@ export default function App() {
           />
         )}
       </main>
+
+      {!isOnline && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 left-4 z-40 max-w-sm flex items-center gap-2 rounded-xl bg-amber-600 text-white px-3.5 py-2 text-xs font-medium shadow-lg print:hidden"
+        >
+          <WifiOff className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>
+            وضع الأوفلاين — العمل محفوظ محليًا
+            {user && pendingSync.pending
+              ? ` (${pendingSync.changesCount} تعديل بانتظار الإنترنت للمزامنة التلقائية)`
+              : ' وسيُزامَن تلقائيًا عند عودة الإنترنت'}
+          </span>
+        </div>
+      )}
+
+      {isOnline && autoSyncedBanner && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 left-4 z-40 max-w-sm flex items-center gap-2 rounded-xl bg-emerald-600 text-white px-3.5 py-2 text-xs font-medium shadow-lg print:hidden"
+        >
+          <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>عاد الإنترنت — تمت المزامنة التلقائية لتعديلات الأوفلاين بنجاح.</span>
+        </div>
+      )}
     </div>
   );
 }

@@ -86,7 +86,14 @@ export interface CellHighlight {
 export type AxisType = 'row' | 'col';
 export type AxisMode = 'add' | 'del';
 
-export type SyncStatus = 'local' | 'connecting' | 'synced' | 'syncing' | 'error';
+export type SyncStatus =
+  | 'local'
+  | 'connecting'
+  | 'synced'
+  | 'syncing'
+  | 'offline'
+  | 'pending'
+  | 'error';
 
 export interface SearchResultItem {
   sheetId: SheetId;

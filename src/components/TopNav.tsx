@@ -1,6 +1,7 @@
-import { AlertTriangle, Cloud, CloudOff, Moon, Search, BarChart3, PackageX, Sun, Glasses } from 'lucide-react';
+import { AlertTriangle, Cloud, CloudOff, Moon, Search, BarChart3, PackageX, Sun, Glasses, WifiOff } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type { SyncStatus, TabId } from '../types/inventory';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface TopNavProps {
   activeTab: TabId;
@@ -11,6 +12,8 @@ interface TopNavProps {
   onToggleTheme: () => void;
   user: User | null;
   syncStatus: SyncStatus;
+  isOnline: boolean;
+  pendingChangesCount: number;
 }
 
 export function TopNav({
@@ -22,6 +25,8 @@ export function TopNav({
   onToggleTheme,
   user,
   syncStatus,
+  isOnline,
+  pendingChangesCount,
 }: TopNavProps) {
   const navItems: Array<{ id: TabId; label: string; icon?: typeof Search; count?: number }> = [
     { id: 'minus', label: '(-) B-N' },
@@ -32,12 +37,17 @@ export function TopNav({
     { id: 'stats', label: 'الإحصائيات', icon: BarChart3 },
   ];
 
-  const syncLabel =
-    syncStatus === 'syncing'
-      ? 'جاري الحفظ...'
-      : user
-        ? 'متزامن'
-        : 'المزامنة السحابية';
+  const syncLabel = !isOnline
+    ? pendingChangesCount > 0
+      ? `أوفلاين (${pendingChangesCount})`
+      : 'أوفلاين'
+    : syncStatus === 'syncing' || syncStatus === 'connecting'
+      ? 'جاري المزامنة...'
+      : syncStatus === 'pending'
+        ? 'بانتظار المزامنة...'
+        : user
+          ? 'متزامن'
+          : 'المزامنة السحابية';
 
   return (
     <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 print:hidden">
@@ -98,8 +108,10 @@ export function TopNav({
           })}
         </nav>
 
-        {/* Zone 3: Primary Cloud Action + Theme Switch */}
+        {/* Zone 3: Install PWA + Primary Cloud Action + Theme Switch */}
         <div className="flex items-center gap-2 shrink-0">
+          <PWAInstallButton variant="compact" />
+
           <button
             type="button"
             onClick={() => onSelectTab('cloud')}
@@ -107,12 +119,16 @@ export function TopNav({
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs sm:text-sm font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
               activeTab === 'cloud'
                 ? 'bg-blue-600 text-white border-blue-600'
-                : user
-                  ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/60'
-                  : 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-transparent hover:bg-slate-800 dark:hover:bg-slate-200'
+                : !isOnline
+                  ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-800 hover:bg-amber-100 dark:hover:bg-amber-900/60'
+                  : user
+                    ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/60'
+                    : 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-transparent hover:bg-slate-800 dark:hover:bg-slate-200'
             }`}
           >
-            {user ? (
+            {!isOnline ? (
+              <WifiOff className="w-4 h-4 shrink-0" aria-hidden="true" />
+            ) : user ? (
               <Cloud className="w-4 h-4 shrink-0" aria-hidden="true" />
             ) : (
               <CloudOff className="w-4 h-4 shrink-0" aria-hidden="true" />

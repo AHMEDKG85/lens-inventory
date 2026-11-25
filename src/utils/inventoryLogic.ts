@@ -711,6 +711,53 @@ export function buildRedirectBlockedAuthError(currentHostname = ''): AuthErrorDe
   };
 }
 
+export const PENDING_SYNC_STORAGE_KEY = 'lens_pending_sync_v1';
+
+export interface PendingSyncState {
+  pending: boolean;
+  uid: string | null;
+  updatedAt: number;
+  changesCount: number;
+}
+
+export function parsePendingSyncState(raw: string | null): PendingSyncState {
+  if (!raw) {
+    return { pending: false, uid: null, updatedAt: 0, changesCount: 0 };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<PendingSyncState>;
+    const pending = Boolean(parsed?.pending);
+    const uid = typeof parsed?.uid === 'string' && parsed.uid ? parsed.uid : null;
+    const updatedAt = Number(parsed?.updatedAt) || 0;
+    const changesCount = Math.max(0, Math.floor(Number(parsed?.changesCount) || 0));
+    return { pending, uid, updatedAt, changesCount };
+  } catch {
+    return { pending: false, uid: null, updatedAt: 0, changesCount: 0 };
+  }
+}
+
+export function serializePendingSyncState(state: PendingSyncState): string {
+  return JSON.stringify(state);
+}
+
+export function isOfflineOrNetworkError(error: unknown): boolean {
+  const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+  const code =
+    error && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code.toLowerCase()
+      : '';
+  return (
+    code.includes('unavailable') ||
+    code.includes('network-request-failed') ||
+    msg.includes('client is offline') ||
+    msg.includes('offline') ||
+    msg.includes('unavailable') ||
+    msg.includes('failed to get document') ||
+    msg.includes('network') ||
+    msg.includes('fetch')
+  );
+}
+
 export function computeLowStockAlerts(data: InventoryData): LowStockAlertItem[] {
   const thresholds = sanitizeLowThresholds(data.lowThresholds);
   const alerts: LowStockAlertItem[] = [];
