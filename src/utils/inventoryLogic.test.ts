@@ -140,13 +140,17 @@ test('monthly sales stats count only stock leaving and classify at the five-unit
   state = applyQuantityChange(state, 'minus', '1.00', '0.25', '4', now + 3_000).nextData;
   state = applyQuantityChange(state, 'plus', '2.00', '0.50', '8', now).nextData;
   state = applyQuantityChange(state, 'plus', '2.00', '0.50', '4', now + 4_000).nextData;
+  state = applyQuantityChange(state, 'mix', '0.50', '0.25', '4', now).nextData;
+  state = applyQuantityChange(state, 'mix', '0.50', '0.25', '0', now + 5_000).nextData;
 
   const stats = computeMonthlyStats(state, '2026-11');
-  assert.equal(stats.totalSoldUnits, 10);
+  assert.equal(stats.totalSoldUnits, 14);
   assert.equal(stats.fastMoving.length, 1);
   assert.equal(stats.fastMoving[0].sold, 6);
-  assert.equal(stats.slowMoving.length, 1);
-  assert.equal(stats.slowMoving[0].sheetId, 'plus');
+  assert.equal(stats.slowMoving.length, 2);
+  assert.equal(stats.slowMoving.find((item) => item.sheetId === 'plus')?.sold, 4);
+  assert.equal(stats.slowMoving.find((item) => item.sheetId === 'mix')?.qty, 0);
+  assert.equal(stats.slowMoving.find((item) => item.sheetId === 'mix')?.sold, 4);
 });
 
 test('backup serialization and legacy JSON parsing round-trip cleanly', () => {

@@ -276,7 +276,7 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
                 {stats.fastMoving.length === 0 ? (
                   <tr>
                     <td colSpan={2} className="px-4 py-6 text-center text-slate-500 dark:text-slate-400">
-                      لا توجد مبيعات مسجلة في هذا الشهر.
+                      لا توجد عدسات تجاوزت 4 قطع مباعة خلال هذا الشهر.
                     </td>
                   </tr>
                 ) : (
@@ -311,7 +311,7 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
               <thead>
                 <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300">
                   <th scope="col" className="px-4 py-2.5">العدسة</th>
-                  <th scope="col" className="px-4 py-2.5">الكمية الموجودة</th>
+                  <th scope="col" className="px-4 py-2.5">المبيعات خلال الشهر</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -330,7 +330,7 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
                         </div>
                       </td>
                       <td className="px-4 py-2.5 font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                        {item.qty}
+                        {item.sold}
                       </td>
                     </tr>
                   ))

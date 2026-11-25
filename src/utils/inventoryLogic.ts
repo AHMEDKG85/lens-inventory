@@ -1339,19 +1339,36 @@ export function computeMonthlyStats(data: InventoryData, yearMonth: string): Mon
       return { sheetId: s as SheetId, sph: r, cyl: c, sold };
     });
 
+  const slowByLens = new Map<string, MonthlySlowItem>();
+  for (const [key, sold] of soldByLens) {
+    if (sold > 4) continue;
+    const [sheetId, sph, cyl] = key.split('|');
+    slowByLens.set(key, {
+      sheetId: sheetId as SheetId,
+      sph,
+      cyl,
+      qty: data.sheets[sheetId]?.q[cellKey(sph, cyl)] || 0,
+      sold,
+    });
+  }
+
   const orderedIds = getOrderedSheetIds(data);
-  const slowMoving: MonthlySlowItem[] = [];
   for (const sId of orderedIds) {
     const sheet = data.sheets[sId];
     if (!sheet) continue;
     for (const [key, qty] of Object.entries(sheet.q)) {
       if (qty <= 0) continue;
       const [sph, cyl] = key.split('|');
-      const sold = soldByLens.get(`${sId}|${key}`) || 0;
-      if (sold <= 4) slowMoving.push({ sheetId: sId, sph, cyl, qty });
+      const lensKey = `${sId}|${key}`;
+      if (!slowByLens.has(lensKey) && (soldByLens.get(lensKey) || 0) <= 4) {
+        slowByLens.set(lensKey, { sheetId: sId, sph, cyl, qty, sold: 0 });
+      }
     }
   }
-  slowMoving.sort((a, b) => b.qty - a.qty);
+
+  const slowMoving = Array.from(slowByLens.values()).sort(
+    (a, b) => b.sold - a.sold || b.qty - a.qty,
+  );
 
   return {
     fastMoving,
