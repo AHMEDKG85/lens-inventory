@@ -1,0 +1,197 @@
+{
+  "entities": {
+    "Inventory": {
+      "title": "Inventory",
+      "description": "Root workspace document for an optical shop's lens inventory and global settings.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the authenticated owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "saleMode": {
+          "type": "boolean",
+          "description": "Whether reducing stock quantity automatically records a sale event."
+        },
+        "lowThresholds": {
+          "type": "object",
+          "description": "Minimum stock thresholds per lens type (minus, plus, mix) for low-stock alerts."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when workspace was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when workspace was last updated."
+        }
+      },
+      "required": ["ownerId", "saleMode", "createdAt", "updatedAt"]
+    },
+    "LensSheet": {
+      "title": "LensSheet",
+      "description": "A prescription matrix sheet (minus, plus, or mix) containing SPH rows, CYL columns, and stock quantities.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the authenticated owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sheetId": {
+          "type": "string",
+          "enum": ["minus", "plus", "mix"],
+          "description": "Identifier of the lens category sheet."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Display label of the lens sheet."
+        },
+        "rows": {
+          "type": "array",
+          "description": "Ordered SPH axis values (up to 100 entries)."
+        },
+        "cols": {
+          "type": "array",
+          "description": "Ordered CYL axis values (up to 100 entries)."
+        },
+        "quantities": {
+          "type": "object",
+          "description": "Native map of 'SPH|CYL' coordinates to integer stock quantities."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when sheet was initialized."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when sheet was last updated."
+        }
+      },
+      "required": ["ownerId", "sheetId", "name", "rows", "cols", "quantities", "createdAt", "updatedAt"]
+    },
+    "FinishedLens": {
+      "title": "FinishedLens",
+      "description": "Out-of-stock lens coordinate awaiting restock.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the authenticated owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sheetId": {
+          "type": "string",
+          "enum": ["minus", "plus", "mix"],
+          "description": "Sheet identifier."
+        },
+        "sph": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20,
+          "description": "SPH power value."
+        },
+        "cyl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20,
+          "description": "CYL power value."
+        },
+        "recordedAtMs": {
+          "type": "number",
+          "description": "Epoch milliseconds when stock reached zero."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when record was written."
+        }
+      },
+      "required": ["ownerId", "sheetId", "sph", "cyl", "recordedAtMs", "createdAt"]
+    },
+    "SaleRecord": {
+      "title": "SaleRecord",
+      "description": "Individual lens sale event logged when stock decreases in sale mode.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the authenticated owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sheetId": {
+          "type": "string",
+          "enum": ["minus", "plus", "mix"],
+          "description": "Sheet identifier."
+        },
+        "sph": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20,
+          "description": "SPH power value."
+        },
+        "cyl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20,
+          "description": "CYL power value."
+        },
+        "qty": {
+          "type": "integer",
+          "description": "Positive integer number of lenses sold."
+        },
+        "recordedAtMs": {
+          "type": "number",
+          "description": "Epoch milliseconds when sale occurred."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when sale record was persisted."
+        }
+      },
+      "required": ["ownerId", "sheetId", "sph", "cyl", "qty", "recordedAtMs", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/inventories/{inventoryId}": {
+      "schema": {
+        "$ref": "#/entities/Inventory"
+      },
+      "description": "Root inventory workspace keyed by owner UID."
+    },
+    "/inventories/{inventoryId}/sheets/{sheetId}": {
+      "schema": {
+        "$ref": "#/entities/LensSheet"
+      },
+      "description": "Prescription matrix sheets (minus, plus, mix) belonging to an inventory workspace."
+    },
+    "/inventories/{inventoryId}/finished/{itemId}": {
+      "schema": {
+        "$ref": "#/entities/FinishedLens"
+      },
+      "description": "Out-of-stock lens coordinates awaiting restock."
+    },
+    "/inventories/{inventoryId}/sales/{saleId}": {
+      "schema": {
+        "$ref": "#/entities/SaleRecord"
+      },
+      "description": "Monthly sales ledger for fast/slow moving analytics."
+    }
+  }
+}

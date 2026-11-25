@@ -1,0 +1,138 @@
+export type SheetId = 'minus' | 'plus' | 'mix';
+
+export type TabId = SheetId | 'fin' | 'search' | 'stats' | 'cloud';
+
+export type LowThresholds = Record<SheetId, number>;
+
+export interface LensSheet {
+  name: string;
+  rows: string[];
+  cols: string[];
+  q: Record<string, number>;
+}
+
+export interface FinishedLens {
+  id?: string;
+  s: SheetId;
+  r: string;
+  c: string;
+  t: number;
+}
+
+export interface SaleRecord {
+  id?: string;
+  t: number;
+  s: SheetId;
+  r: string;
+  c: string;
+  n: number;
+}
+
+export interface InventoryData {
+  sheets: Record<SheetId, LensSheet>;
+  finished: FinishedLens[];
+  sales: SaleRecord[];
+  saleMode: boolean;
+  lowThresholds: LowThresholds;
+  _t?: number;
+}
+
+export interface CellHighlight {
+  s: SheetId;
+  r: string;
+  c: string;
+}
+
+export type AxisType = 'row' | 'col';
+export type AxisMode = 'add' | 'del';
+
+export type SyncStatus = 'local' | 'connecting' | 'synced' | 'syncing' | 'error';
+
+export interface SearchResultItem {
+  sheetId: SheetId;
+  sph: string;
+  cyl: string;
+  qty: number;
+  isFinished: boolean;
+}
+
+export interface LowStockAlertItem {
+  sheetId: SheetId;
+  sph: string;
+  cyl: string;
+  qty: number;
+  threshold: number;
+  severity: 'critical' | 'warning';
+}
+
+export interface MonthlyFastItem {
+  sheetId: SheetId;
+  sph: string;
+  cyl: string;
+  sold: number;
+}
+
+export interface MonthlySlowItem {
+  sheetId: SheetId;
+  sph: string;
+  cyl: string;
+  qty: number;
+}
+
+export interface MonthlyStatsResult {
+  fastMoving: MonthlyFastItem[];
+  slowMoving: MonthlySlowItem[];
+  totalSoldUnits: number;
+  distinctSoldCount: number;
+}
+
+export interface DailySalesPoint {
+  dateKey: string;
+  label: string;
+  total: number;
+  minus: number;
+  plus: number;
+  mix: number;
+}
+
+export interface SalesTrend30DaysResult {
+  days: DailySalesPoint[];
+  total30Days: number;
+  peakDay: DailySalesPoint | null;
+}
+
+export type PrintMode = 'detailed' | 'finished-only';
+
+export interface StockedLensPrintItem {
+  sheetId: SheetId;
+  sph: string;
+  cyl: string;
+  qty: number;
+  threshold: number;
+  isLow: boolean;
+}
+
+export interface SheetInventoryReportGroup {
+  sheetId: SheetId;
+  sheetName: string;
+  threshold: number;
+  totalUnits: number;
+  stockedCount: number;
+  lowCount: number;
+  items: StockedLensPrintItem[];
+}
+
+export interface DetailedInventoryReport {
+  groups: SheetInventoryReportGroup[];
+  totalUnits: number;
+  totalStockedPowers: number;
+  totalLowCount: number;
+  totalFinishedCount: number;
+}
+
+export interface FinishedPrintGroup {
+  sheetId: SheetId;
+  sheetName: string;
+  items: FinishedLens[];
+}
+

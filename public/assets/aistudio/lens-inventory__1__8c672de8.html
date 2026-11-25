@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>مخزن العدسات</title>
+<style>
+:root{--bg:#f5f6f8;--card:#fff;--tx:#1d2330;--mut:#6b7380;--bd:#d5d9e0;--ac:#1f6feb;--ok:#e7f6ec;--low:#fff2d6;--bad:#fde4e4}
+:root[data-theme="dark"]{--bg:#12151c;--card:#1c212c;--tx:#e8ebf0;--mut:#9aa3b2;--bd:#343b4a;--ac:#5b9bff;--ok:#1e3a29;--low:#4a3d17;--bad:#4a2323;--sh:0 2px 8px rgba(0,0,0,.4)}
+:root{--sh:0 2px 6px rgba(20,30,60,.12)}
+body{margin:0;font-family:Tahoma,Arial,sans-serif;background:var(--bg);color:var(--tx)}
+header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 14px;background:var(--card);border-bottom:1px solid var(--bd);position:sticky;top:0;z-index:5}
+button{font:inherit;font-size:14px;padding:8px 16px;border:1px solid var(--bd);background:var(--card);color:var(--tx);border-radius:999px;cursor:pointer;box-shadow:var(--sh);transition:transform .15s,box-shadow .15s,background .15s}
+button:hover{transform:translateY(-1px);border-color:var(--ac)}
+button:active{transform:translateY(0) scale(.97)}
+button.on{background:linear-gradient(135deg,#3b82f6,#6366f1);color:#fff;border-color:transparent;box-shadow:0 4px 12px rgba(79,102,241,.4)}
+button.ic{padding:8px 12px;font-size:16px}
+.badge{background:#d93025;color:#fff;border-radius:10px;padding:0 7px;font-size:12px;margin-right:4px}
+main{padding:14px}
+.bar{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px;align-items:center}
+.wrap{direction:ltr;width:fit-content;max-width:100%;margin-right:auto;margin-left:0;overflow:auto;max-height:76vh;background:var(--card);border:1px solid var(--bd);border-radius:14px;box-shadow:var(--sh)}
+table{border-collapse:collapse;direction:ltr}
+th,td{border:1px solid var(--bd);text-align:center;padding:0;min-width:46px}
+th{background:var(--bg);position:sticky;top:0;font-size:13px;padding:6px}
+th.r{left:0;position:sticky;z-index:2}
+td input{width:44px;border:0;background:transparent;color:var(--tx);text-align:center;font:inherit;padding:7px 2px}
+.hl{outline:3px solid #f59e0b;outline-offset:-3px}
+td.ok{background:var(--ok)}td.low{background:var(--low)}
+.list td,.list th{padding:7px 10px;position:static}
+.list{direction:rtl;width:100%;max-width:760px}
+.list input{width:60px;border:1px solid var(--bd);border-radius:6px}
+h3{margin:18px 0 6px}.mut{color:var(--mut);font-size:13px}
+</style>
+</head>
+<body>
+<header id="tabs"></header>
+<main id="app"></main>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+<script>
+const KEY='lens_inventory_v1';
+const mk=(a,b,s)=>{const r=[];for(let x=a;x<=b+1e-9;x+=s)r.push(x.toFixed(2));return r};
+const init=()=>({
+  sheets:{
+    minus:{name:'(-) B-N',rows:['plano',...mk(.25,6,.25)],cols:['plano',...mk(.25,4,.25)],q:{}},
+    plus:{name:'(+) B-N',rows:['plano',...mk(.25,6,.25)],cols:['plano',...mk(.25,4,.25)],q:{}},
+    mix:{name:'Mix',rows:['plano',...mk(.25,6,.25)],cols:['plano',...mk(.25,4,.25)],q:{}}
+  },finished:[],sales:[],saleMode:true});
+let D;try{D=JSON.parse(localStorage.getItem(KEY))}catch(e){}
+if(!D)D=init();
+let tab='minus';
+let theme=localStorage.getItem('lens_theme')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light');
+const applyTheme=()=>{document.documentElement.dataset.theme=theme;try{localStorage.setItem('lens_theme',theme)}catch(e){}};
+const toggleTheme=()=>{theme=theme=='dark'?'light':'dark';applyTheme();render()};
+applyTheme();
+const save=()=>{D._t=Date.now();try{localStorage.setItem(KEY,JSON.stringify(D))}catch(e){}cloudPush()};
+const k=(r,c)=>r+'|'+c;
+const num=v=>isNaN(parseFloat(v))?Infinity:parseFloat(v);
+const lensName=(s,r,c)=>`${D.sheets[s].name} — SPH ${r} / CYL ${c}`;
+
+function setQty(s,r,c,val){
+  const sh=D.sheets[s],key=k(r,c),old=sh.q[key]||0;
+  if(val===''){delete sh.q[key];save();render();return}   // مسح الخانة = تصحيح وليس بيع
+  const n=Math.max(0,parseInt(val)||0);
+  if(n<old&&D.saleMode)D.sales.push({t:Date.now(),s,r,c,n:old-n});
+  if(n>0){sh.q[key]=n;D.finished=D.finished.filter(f=>!(f.s==s&&f.r==r&&f.c==c))}
+  else{delete sh.q[key];
+    if(old>0&&!D.finished.some(f=>f.s==s&&f.r==r&&f.c==c))D.finished.push({s,r,c,t:Date.now()})}
+  save();render();
+}
+let axis=null;
+const AR='٠١٢٣٤٥٦٧٨٩';
+const norm=v=>{v=v.trim().replace(/[٠-٩]/g,d=>AR.indexOf(d)).replace(/[٫,،]/g,'.');
+  return(v.toLowerCase()=='plano')?'plano':(!isNaN(parseFloat(v))&&isFinite(v)?parseFloat(v).toFixed(2):v)};
+const ord=x=>x=='plano'?-1:(isNaN(parseFloat(x))?1e9:parseFloat(x));
+function openAxis(s,type,mode){axis={s,type,mode,msg:''};render();setTimeout(()=>{const e=document.getElementById('axv');e&&e.focus()},0)}
+function doAxis(){
+  const{s,type,mode}=axis,sh=D.sheets[s],arr=type=='row'?sh.rows:sh.cols;
+  const v=norm(document.getElementById('axv').value);
+  if(!v){axis.msg='اكتب قيمة';return render()}
+  if(mode=='add'){
+    if(arr.includes(v)){axis.msg='القيمة موجودة بالفعل';return render()}
+    arr.push(v);arr.sort((x,y)=>ord(x)-ord(y));
+  }else{
+    if(!arr.includes(v)){axis.msg='القيمة غير موجودة';return render()}
+    arr.splice(arr.indexOf(v),1);
+    Object.keys(sh.q).forEach(key=>{const[r,c]=key.split('|');if((type=='row'?r:c)==v)delete sh.q[key]});
+    D.finished=D.finished.filter(f=>!(f.s==s&&(type=='row'?f.r:f.c)==v));
+  }
+  axis=null;save();render();
+}
+function arrived(i){
+  const f=D.finished[i],inp=document.getElementById('a'+i),n=parseInt(inp.value);
+  if(!(n>0))return alert('اكتب عدد أكبر من صفر');
+  D.sheets[f.s].q[k(f.r,f.c)]=n;D.finished.splice(i,1);save();render();
+}
+function dropFinished(i){D.finished.splice(i,1);save();render()}
+
+function renderSheet(s){
+  const sh=D.sheets[s];
+  let h=`<div class="bar"><b>${sh.name}</b>
+  <button onclick="openAxis('${s}','row','add')">+ صف أفقي (SPH)</button>
+  <button onclick="openAxis('${s}','col','add')">+ عمود (CYL)</button>
+  <button onclick="openAxis('${s}','row','del')">حذف صف</button>
+  <button onclick="openAxis('${s}','col','del')">حذف عمود</button>
+  <label><input type="checkbox" ${D.saleMode?'checked':''} onchange="D.saleMode=this.checked;save()"> النقص في الكمية = بيع (الزيادة أو مسح الخانة لا تُحسب)</label></div>
+  ${axis&&axis.s==s?`<div class="bar"><b>${axis.mode=='add'?'إضافة':'حذف'} ${axis.type=='row'?'صف (SPH)':'عمود (CYL)'}:</b><input id="axv" placeholder="مثال 6.25" style="padding:7px 12px;border-radius:999px;border:1px solid var(--bd);background:var(--card);color:var(--tx);width:110px" onkeydown="if(event.key=='Enter')doAxis()"><button class="on" onclick="doAxis()">${axis.mode=='add'?'إضافة':'حذف نهائي'}</button><button onclick="axis=null;render()">إلغاء</button><span style="color:#d93025">${axis.msg}</span></div>`:''}
+  <div class="mut" style="margin-bottom:6px">اكتب الكمية في الخانة. لما تبقى صفر العدسة بتروح صفحة "العدسات الخلصانة" تلقائي.</div>
+  <div class="wrap"><table><tr><th class="r"></th>${sh.cols.map(c=>`<th>${c}</th>`).join('')}</tr>`;
+  sh.rows.forEach(r=>{
+    h+=`<tr><th class="r">${r}</th>`;
+    sh.cols.forEach(c=>{
+      const q=sh.q[k(r,c)]||0;
+      const hc=hl&&hl.s==s&&hl.r==r&&hl.c==c?' hl':'';
+      h+=`<td class="${(q>2?'ok':q>0?'low':'')+hc}"><input type="number" min="0" value="${q||''}" onchange="setQty('${s}','${r}','${c}',this.value)"></td>`;
+    });h+='</tr>';
+  });
+  return h+'</table></div>';
+}
+function renderFinished(){
+  if(!D.finished.length)return '<p>مفيش عدسات خلصانة حاليًا 👌</p>';
+  let h='<p class="mut">اكتب كام عدسة وصلت واضغط "وصلت" وهترجع مكانها في الجدول تلقائي.</p><table class="list"><tr><th>العدسة</th><th>تاريخ الخلاص</th><th>وصل كام؟</th><th></th></tr>';
+  D.finished.forEach((f,i)=>{
+    h+=`<tr><td>${lensName(f.s,f.r,f.c)}</td><td>${new Date(f.t).toLocaleDateString('ar-EG')}</td>
+    <td><input id="a${i}" type="number" min="1"></td>
+    <td><button onclick="arrived(${i})">وصلت</button> <button onclick="dropFinished(${i})">إخفاء</button></td></tr>`});
+  return h+'</table>';
+}
+let hl=null,srch={sph:'',cyl:'',sh:'all'};
+function renderSearch(){
+  const inp='padding:8px 14px;border-radius:999px;border:1px solid var(--bd);background:var(--card);color:var(--tx);width:120px';
+  return `<div class="bar"><b>بحث عن عدسة:</b>
+  <input style="${inp}" placeholder="SPH مثال 1.25" value="${srch.sph}" oninput="srch.sph=this.value;runSearch()">
+  <input style="${inp}" placeholder="CYL مثال 0.50" value="${srch.cyl}" oninput="srch.cyl=this.value;runSearch()">
+  <select style="${inp};width:auto" onchange="srch.sh=this.value;runSearch()">
+   <option value="all">كل الأنواع</option>${Object.keys(D.sheets).map(x=>`<option value="${x}" ${srch.sh==x?'selected':''}>${D.sheets[x].name}</option>`).join('')}</select></div>
+  <div class="mut" style="margin-bottom:8px">اكتب SPH أو CYL أو الاتنين. تقدر تكتب علامة - أو + قبل SPH عشان يبحث في النوع المناسب. اكتب plano للعدسات الـ plano.</div>
+  <div id="sres">${searchHTML()}</div>`;
+}
+function runSearch(){document.getElementById('sres').innerHTML=searchHTML()}
+function searchHTML(){
+  let sp=srch.sph.trim(),cy=srch.cyl.trim(),only=srch.sh;
+  if(!sp&&!cy)return '<p class="mut">ابدأ بكتابة المقاس...</p>';
+  if(/^-/.test(sp)&&only=='all')only='minus';else if(/^\+/.test(sp)&&only=='all')only='plus';
+  const f=v=>v?norm(v.replace(/^[-+]/,'')):'';
+  sp=f(sp);cy=f(cy);
+  const res=[];
+  Object.keys(D.sheets).forEach(x=>{
+    if(only!='all'&&only!=x)return;const sh=D.sheets[x];
+    sh.rows.forEach(r=>{if(sp&&r!=sp)return;
+      sh.cols.forEach(c=>{if(cy&&c!=cy)return;
+        const q=sh.q[k(r,c)]||0;
+        res.push({x,r,c,q,fin:D.finished.some(z=>z.s==x&&z.r==r&&z.c==c)})})})});
+  if(!res.length)return '<p>مفيش مقاس بالشكل ده في الجداول.</p>';
+  res.sort((a,b)=>(b.q>0)-(a.q>0));
+  return '<table class="list"><tr><th>العدسة</th><th>الحالة</th><th></th></tr>'+res.slice(0,60).map(z=>
+   `<tr><td>${lensName(z.x,z.r,z.c)}</td><td>${z.q>0?`<b style="color:#1a9a4a">متوفر: ${z.q}</b>`:z.fin?'<span style="color:#d93025">خلصانة</span>':'<span class="mut">غير مسجلة</span>'}</td>
+   <td><button onclick="goCell('${z.x}','${z.r}','${z.c}')">افتح في الجدول</button>${z.q>0?` <button onclick="setQty('${z.x}','${z.r}','${z.c}',${z.q-1})">بيع 1</button>`:''}</td></tr>`).join('')+'</table>'+(res.length>60?'<p class="mut">اتعرض أول 60 نتيجة، حدد البحث أكتر.</p>':'');
+}
+function goCell(x,r,c){tab=x;hl={s:x,r,c};render();const e=document.querySelector('td.hl');if(e)e.scrollIntoView({block:'center',inline:'center'});hl=null}
+let month=new Date().toISOString().slice(0,7);
+function renderStats(){
+  const agg={};
+  D.sales.forEach(x=>{
+    if(new Date(x.t).toISOString().slice(0,7)!==month&&new Date(x.t).toLocaleDateString('en-CA').slice(0,7)!==month)return;
+    const key=x.s+'|'+x.r+'|'+x.c;agg[key]=(agg[key]||0)+x.n});
+  const fast=Object.entries(agg).sort((a,b)=>b[1]-a[1]).slice(0,15);
+  const slow=[];
+  Object.keys(D.sheets).forEach(s=>Object.entries(D.sheets[s].q).forEach(([key,q])=>{
+    const[r,c]=key.split('|');if(!agg[s+'|'+key])slow.push([s,r,c,q])}));
+  slow.sort((a,b)=>b[3]-a[3]);
+  const row=(x,y)=>`<tr><td>${x}</td><td>${y}</td></tr>`;
+  return `<div class="bar">الشهر: <input type="month" value="${month}" onchange="month=this.value;render()"><button onclick="if(confirm('مسح كل سجل المبيعات؟')){D.sales=[];save();render()}">مسح سجل المبيعات</button></div>
+  <h3>🔥 عدسات بتخلص بسرعة (الأكثر بيعًا)</h3>
+  <table class="list"><tr><th>العدسة</th><th>اتباع</th></tr>${fast.map(([key,n])=>{const[s,r,c]=key.split('|');return row(lensName(s,r,c),n)}).join('')||row('مفيش مبيعات مسجلة في الشهر ده','')}</table>
+  <h3>🐢 عدسات بطيئة (في المخزن ولم تُبَع)</h3>
+  <table class="list"><tr><th>العدسة</th><th>الكمية الموجودة</th></tr>${slow.slice(0,30).map(x=>row(lensName(x[0],x[1],x[2]),x[3])).join('')||row('لا يوجد','')}</table>
+  <p class="mut">الإحصائيات بتتحسب من النقص اللي بتسجله في الجداول (بيع).</p>`;
+}
+function render(){
+  const T=[['minus','(-) B-N'],['plus','(+) B-N'],['mix','Mix'],['fin','العدسات الخلصانة'],['search','🔍 بحث'],['stats','إحصائيات الشهر'],['cloud','☁️ مزامنة']];
+  document.getElementById('tabs').innerHTML=T.map(([id,n])=>`<button class="${tab==id?'on':''}" onclick="tab='${id}';render()">${n}${id=='cloud'?(cloud.user?' 🟢':' ⚪'):''}${id=='fin'&&D.finished.length?`<span class="badge">${D.finished.length}</span>`:''}</button>`).join('')+
+   `<span style="flex:1"></span><button class="ic" onclick="toggleTheme()" title="نهاري / ليلي">${theme=='dark'?'☀️':'🌙'}</button><button onclick="exportData()">حفظ نسخة</button><button onclick="document.getElementById('imp').click()">استرجاع نسخة</button><input id="imp" type="file" accept=".json" hidden onchange="importData(this.files[0])">`;
+  document.getElementById('app').innerHTML=tab=='fin'?renderFinished():tab=='search'?renderSearch():tab=='cloud'?renderCloud():tab=='stats'?renderStats():renderSheet(tab);
+}
+function exportData(){
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([JSON.stringify(D)],{type:'application/json'}));
+  a.download='lens-backup-'+new Date().toISOString().slice(0,10)+'.json';a.click();
+}
+function importData(f){
+  if(!f)return;const r=new FileReader();
+  r.onload=()=>{try{D=JSON.parse(r.result);save();render()}catch(e){alert('الملف غير صالح')}};r.readAsText(f);
+}
+
+/* ===== Firebase sync ===== */
+const FBKEY='lens_fb_config';
+var cloud={user:null,db:null,unsub:null,msg:'',timer:null};
+function cloudInit(){
+  let cfg=null;try{cfg=JSON.parse(localStorage.getItem(FBKEY))}catch(e){}
+  if(!cfg)return;
+  if(typeof firebase==='undefined'){cloud.msg='تعذر تحميل Firebase (تأكد من الإنترنت)';return}
+  try{
+    if(!firebase.apps.length)firebase.initializeApp(cfg);
+    cloud.db=firebase.firestore();
+    firebase.auth().onAuthStateChanged(u=>{cloud.user=u;u?startSync():stopSync();render()});
+  }catch(e){cloud.msg=e.message}
+}
+function ref(){return cloud.db.collection('lens').doc(cloud.user.uid)}
+function startSync(){
+  stopSync();
+  cloud.unsub=ref().onSnapshot(snap=>{
+    if(snap.metadata.hasPendingWrites)return;
+    if(!snap.exists){cloudPushNow();return}
+    const d=snap.data(),t=d.t||0;
+    if(t>(D._t||0)){
+      try{D=JSON.parse(d.json)}catch(e){return}
+      D._t=t;try{localStorage.setItem(KEY,JSON.stringify(D))}catch(e){}
+      if(!(document.activeElement&&document.activeElement.tagName=='INPUT'))render();
+    }else if(t<(D._t||0))cloudPushNow();
+  },e=>{cloud.msg='خطأ مزامنة: '+e.message;render()});
+}
+function stopSync(){if(cloud.unsub){cloud.unsub();cloud.unsub=null}}
+function cloudPush(){if(!cloud.user)return;clearTimeout(cloud.timer);cloud.timer=setTimeout(cloudPushNow,700)}
+function cloudPushNow(){if(!cloud.user)return;ref().set({json:JSON.stringify(D),t:D._t||Date.now()}).catch(e=>{cloud.msg='تعذر الحفظ: '+e.message;render()})}
+function saveCfg(){
+  const txt=document.getElementById('cfg').value;
+  try{
+    const o=Function('return ('+txt.slice(txt.indexOf('{'),txt.lastIndexOf('}')+1)+')')();
+    if(!o.apiKey||!o.projectId)throw new Error('الإعداد ناقص');
+    localStorage.setItem(FBKEY,JSON.stringify(o));location.reload();
+  }catch(e){cloud.msg='الإعداد غير صالح: '+e.message;render()}
+}
+function resetCfg(){if(confirm('مسح إعداد Firebase من هذا الجهاز؟')){localStorage.removeItem(FBKEY);location.reload()}}
+function login(create){
+  const e=document.getElementById('em').value.trim(),p=document.getElementById('pw').value;
+  const a=firebase.auth();
+  (create?a.createUserWithEmailAndPassword(e,p):a.signInWithEmailAndPassword(e,p)).then(()=>{cloud.msg=''}).catch(x=>{cloud.msg=x.message;render()});
+}
+function renderCloud(){
+  const hasCfg=!!localStorage.getItem(FBKEY),box='max-width:560px;display:flex;flex-direction:column;gap:10px';
+  const inp='padding:9px 14px;border-radius:12px;border:1px solid var(--bd);background:var(--card);color:var(--tx);font:inherit';
+  const err=cloud.msg?`<div style="color:#d93025">${cloud.msg}</div>`:'';
+  if(!hasCfg)return `<div style="${box}"><h3 style="margin:0">ربط Firebase</h3>
+   <div class="mut">الصق هنا إعداد الويب (firebaseConfig) من إعدادات مشروعك في Firebase.</div>
+   <textarea id="cfg" rows="9" dir="ltr" style="${inp}" placeholder='{ apiKey: "...", authDomain: "...", projectId: "...", appId: "..." }'></textarea>
+   <button class="on" onclick="saveCfg()">حفظ الإعداد</button>${err}</div>`;
+  if(!cloud.user)return `<div style="${box}"><h3 style="margin:0">تسجيل الدخول</h3>
+   <input id="em" type="email" dir="ltr" placeholder="الإيميل" style="${inp}">
+   <input id="pw" type="password" dir="ltr" placeholder="كلمة السر (6 حروف على الأقل)" style="${inp}" onkeydown="if(event.key=='Enter')login(false)">
+   <div style="display:flex;gap:8px"><button class="on" onclick="login(false)">دخول</button><button onclick="login(true)">إنشاء حساب (أول مرة)</button></div>
+   ${err}<button onclick="resetCfg()" style="align-self:flex-start">تغيير إعداد Firebase</button></div>`;
+  return `<div style="${box}"><h3 style="margin:0">🟢 متصل ومتزامن</h3>
+   <div>الحساب: <b dir="ltr">${cloud.user.email}</b></div>
+   <div class="mut">أي تعديل بيتحفظ في السحابة تلقائي وبيظهر على باقي الأجهزة اللي دخلت بنفس الحساب.</div>
+   <div style="display:flex;gap:8px"><button onclick="cloudPushNow();cloud.msg='تم الرفع ✓';render()">رفع الآن</button><button onclick="firebase.auth().signOut()">تسجيل خروج</button></div>${err}</div>`;
+}
+cloudInit();
+render();
+</script>
+</body>
+</html>

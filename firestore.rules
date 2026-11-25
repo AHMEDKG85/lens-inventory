@@ -1,0 +1,226 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(ownerId) {
+      return isEmailVerified() && request.auth.uid == ownerId;
+    }
+
+    function isValidSheetId(sheetId) {
+      return sheetId in ['minus', 'plus', 'mix'];
+    }
+
+    function isValidAxisList(arr) {
+      return arr is list
+        && arr.size() >= 1
+        && arr.size() <= 100
+        && arr[0] is string
+        && arr[0].size() >= 1
+        && arr[0].size() <= 20;
+    }
+
+    function isValidPowerStr(s) {
+      return s is string && s.size() >= 1 && s.size() <= 20;
+    }
+
+    function isValidEpochMs(ms) {
+      return (ms is int || ms is float) && ms >= 0 && ms <= 9999999999999;
+    }
+
+    function isValidLowThresholds(t) {
+      return t is map
+        && t.keys().hasAll(['minus', 'plus', 'mix'])
+        && t.keys().hasOnly(['minus', 'plus', 'mix'])
+        && t.minus is int && t.minus >= 1 && t.minus <= 1000
+        && t.plus is int && t.plus >= 1 && t.plus <= 1000
+        && t.mix is int && t.mix >= 1 && t.mix <= 1000;
+    }
+
+    // Entity Validation Blueprints
+    function isValidInventory(data, inventoryId) {
+      return data.keys().hasAll(['ownerId', 'saleMode', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'saleMode', 'lowThresholds', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == inventoryId
+        && data.ownerId == request.auth.uid
+        && data.saleMode is bool
+        && (!('lowThresholds' in data) || isValidLowThresholds(data.lowThresholds))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLensSheet(data, inventoryId, sheetId) {
+      return data.keys().hasAll(['ownerId', 'sheetId', 'name', 'rows', 'cols', 'quantities', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'sheetId', 'name', 'rows', 'cols', 'quantities', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == inventoryId
+        && data.ownerId == request.auth.uid
+        && isValidSheetId(sheetId)
+        && data.sheetId == sheetId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 40
+        && isValidAxisList(data.rows)
+        && isValidAxisList(data.cols)
+        && data.quantities is map && data.quantities.size() <= 2500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFinishedLens(data, inventoryId) {
+      return data.keys().hasAll(['ownerId', 'sheetId', 'sph', 'cyl', 'recordedAtMs', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'sheetId', 'sph', 'cyl', 'recordedAtMs', 'createdAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == inventoryId
+        && data.ownerId == request.auth.uid
+        && isValidSheetId(data.sheetId)
+        && isValidPowerStr(data.sph)
+        && isValidPowerStr(data.cyl)
+        && isValidEpochMs(data.recordedAtMs)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSaleRecord(data, inventoryId) {
+      return data.keys().hasAll(['ownerId', 'sheetId', 'sph', 'cyl', 'qty', 'recordedAtMs', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'sheetId', 'sph', 'cyl', 'qty', 'recordedAtMs', 'createdAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == inventoryId
+        && data.ownerId == request.auth.uid
+        && isValidSheetId(data.sheetId)
+        && isValidPowerStr(data.sph)
+        && isValidPowerStr(data.cyl)
+        && data.qty is int && data.qty >= 1 && data.qty <= 100000
+        && isValidEpochMs(data.recordedAtMs)
+        && data.createdAt is timestamp;
+    }
+
+    // Master Gate helper for subcollections (supports atomic batch creation via getAfter/existsAfter)
+    function parentInventoryOwnerAfter(inventoryId) {
+      return existsAfter(/databases/$(database)/documents/inventories/$(inventoryId))
+        && getAfter(/databases/$(database)/documents/inventories/$(inventoryId)).data.ownerId == request.auth.uid;
+    }
+
+    function parentInventoryOwnerNow(inventoryId) {
+      return exists(/databases/$(database)/documents/inventories/$(inventoryId))
+        && get(/databases/$(database)/documents/inventories/$(inventoryId)).data.ownerId == request.auth.uid;
+    }
+
+    match /inventories/{inventoryId} {
+      allow get: if isValidId(inventoryId) && isOwner(inventoryId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if false;
+      allow create: if isEmailVerified()
+        && isValidId(inventoryId)
+        && isValidInventory(incoming(), inventoryId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isEmailVerified()
+        && isValidId(inventoryId)
+        && isValidInventory(incoming(), inventoryId)
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['saleMode', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['lowThresholds', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['saleMode', 'lowThresholds', 'updatedAt'])
+        );
+      allow delete: if false;
+
+      match /sheets/{sheetId} {
+        allow get: if isValidId(inventoryId) && isValidSheetId(sheetId) && isOwner(inventoryId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isEmailVerified() && inventoryId == request.auth.uid && existing().ownerId == request.auth.uid;
+        allow create: if isEmailVerified()
+          && isValidId(inventoryId)
+          && isValidSheetId(sheetId)
+          && isValidLensSheet(incoming(), inventoryId, sheetId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentInventoryOwnerAfter(inventoryId);
+        allow update: if isEmailVerified()
+          && isValidId(inventoryId)
+          && isValidSheetId(sheetId)
+          && isValidLensSheet(incoming(), inventoryId, sheetId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().sheetId == existing().sheetId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && parentInventoryOwnerNow(inventoryId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['quantities', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['rows', 'cols', 'quantities', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'rows', 'cols', 'quantities', 'updatedAt'])
+          );
+        allow delete: if false;
+      }
+
+      match /finished/{itemId} {
+        allow get: if isValidId(inventoryId) && isValidId(itemId) && isOwner(inventoryId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isEmailVerified() && inventoryId == request.auth.uid && existing().ownerId == request.auth.uid;
+        allow create: if isEmailVerified()
+          && isValidId(inventoryId)
+          && isValidId(itemId)
+          && isValidFinishedLens(incoming(), inventoryId)
+          && incoming().createdAt == request.time
+          && parentInventoryOwnerAfter(inventoryId);
+        allow update: if isEmailVerified()
+          && isValidId(inventoryId)
+          && isValidId(itemId)
+          && isValidFinishedLens(incoming(), inventoryId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && parentInventoryOwnerNow(inventoryId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['recordedAtMs']);
+        allow delete: if isValidId(inventoryId)
+          && isValidId(itemId)
+          && isOwner(inventoryId)
+          && existing().ownerId == request.auth.uid
+          && parentInventoryOwnerNow(inventoryId);
+      }
+
+      match /sales/{saleId} {
+        allow get: if isValidId(inventoryId) && isValidId(saleId) && isOwner(inventoryId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isEmailVerified() && inventoryId == request.auth.uid && existing().ownerId == request.auth.uid;
+        allow create: if isEmailVerified()
+          && isValidId(inventoryId)
+          && isValidId(saleId)
+          && isValidSaleRecord(incoming(), inventoryId)
+          && incoming().createdAt == request.time
+          && parentInventoryOwnerAfter(inventoryId);
+        allow update: if false;
+        allow delete: if isValidId(inventoryId)
+          && isValidId(saleId)
+          && isOwner(inventoryId)
+          && existing().ownerId == request.auth.uid
+          && parentInventoryOwnerNow(inventoryId);
+      }
+    }
+  }
+}

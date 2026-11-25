@@ -1,0 +1,204 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  addAxisValue,
+  applyQuantityChange,
+  computeDetailedInventoryReport,
+  computeLast30DaysSalesTrend,
+  computeLowStockAlerts,
+  computeMonthlyStats,
+  createInitialInventory,
+  finishedDocId,
+  groupFinishedLensesBySheet,
+  markLensArrived,
+  normalizePower,
+  parseLegacyOrCurrentBackup,
+  removeAxisValue,
+  sanitizeLowThresholds,
+  searchLenses,
+  serializeBackup,
+} from './inventoryLogic';
+
+test('normalizePower handles Arabic numerals, decimal separators, and plano', () => {
+  assert.equal(normalizePower('١.٢٥'), '1.25');
+  assert.equal(normalizePower('٢٫٥'), '2.50');
+  assert.equal(normalizePower('PLANO'), 'plano');
+  assert.equal(normalizePower('0.5'), '0.50');
+  assert.equal(normalizePower('  '), '');
+});
+
+test('applyQuantityChange logs sale on decrease and moves to finished at zero', () => {
+  const initial = createInitialInventory();
+  const step1 = applyQuantityChange(initial, 'minus', '1.00', '0.50', '5', 1000);
+  assert.equal(step1.nextData.sheets.minus.q['1.00|0.50'], 5);
+  assert.equal(step1.saleAdded, null);
+  assert.equal(step1.nextData.finished.length, 0);
+
+  const step2 = applyQuantityChange(step1.nextData, 'minus', '1.00', '0.50', '2', 2000);
+  assert.equal(step2.nextData.sheets.minus.q['1.00|0.50'], 2);
+  assert.equal(step2.saleAdded?.n, 3);
+  assert.equal(step2.nextData.sales.length, 1);
+
+  const step3 = applyQuantityChange(step2.nextData, 'minus', '1.00', '0.50', '0', 3000);
+  assert.equal(step3.nextData.sheets.minus.q['1.00|0.50'], undefined);
+  assert.equal(step3.saleAdded?.n, 2);
+  assert.equal(step3.finishedAdded?.r, '1.00');
+  assert.equal(step3.nextData.finished.length, 1);
+});
+
+test('applyQuantityChange clearing cell is treated as correction without sale or finished', () => {
+  const initial = createInitialInventory();
+  const step1 = applyQuantityChange(initial, 'plus', '2.00', 'plano', '4', 1000);
+  const step2 = applyQuantityChange(step1.nextData, 'plus', '2.00', 'plano', '', 2000);
+  assert.equal(step2.nextData.sheets.plus.q['2.00|plano'], undefined);
+  assert.equal(step2.saleAdded, null);
+  assert.equal(step2.finishedAdded, null);
+  assert.equal(step2.nextData.sales.length, 0);
+  assert.equal(step2.nextData.finished.length, 0);
+});
+
+test('markLensArrived restores stock and removes finished item', () => {
+  const initial = createInitialInventory();
+  const s1 = applyQuantityChange(initial, 'mix', '1.25', '0.75', '3', 1000).nextData;
+  const s2 = applyQuantityChange(s1, 'mix', '1.25', '0.75', '0', 2000).nextData;
+  assert.equal(s2.finished.length, 1);
+
+  const arrived = markLensArrived(s2, 'mix', '1.25', '0.75', 8, 3000);
+  assert.equal(arrived.ok, true);
+  assert.equal(arrived.nextData.sheets.mix.q['1.25|0.75'], 8);
+  assert.equal(arrived.nextData.finished.length, 0);
+  assert.equal(arrived.removedFinishedId, finishedDocId('mix', '1.25', '0.75'));
+});
+
+test('addAxisValue and removeAxisValue maintain sort order and clean dependent data', () => {
+  const initial = createInitialInventory();
+  const added = addAxisValue(initial, 'minus', 'row', '6.25');
+  assert.equal(added.ok, true);
+  assert.equal(added.nextData.sheets.minus.rows.at(-1), '6.25');
+
+  const stocked = applyQuantityChange(added.nextData, 'minus', '6.25', '0.25', '4', 1000).nextData;
+  const removed = removeAxisValue(stocked, 'minus', 'row', '6.25');
+  assert.equal(removed.ok, true);
+  assert.equal(removed.nextData.sheets.minus.rows.includes('6.25'), false);
+  assert.equal(removed.nextData.sheets.minus.q['6.25|0.25'], undefined);
+});
+
+test('searchLenses detects +/- prefixes and prioritizes stocked items', () => {
+  let state = createInitialInventory();
+  state = applyQuantityChange(state, 'minus', '1.25', '0.50', '7', 1000).nextData;
+  state = applyQuantityChange(state, 'plus', '1.25', '0.50', '3', 1000).nextData;
+
+  const minusRes = searchLenses(state, '-1.25', '0.50', 'all');
+  assert.equal(minusRes.length, 1);
+  assert.equal(minusRes[0].sheetId, 'minus');
+  assert.equal(minusRes[0].qty, 7);
+
+  const allRes = searchLenses(state, '1.25', '', 'all');
+  assert.ok(allRes.length > 2);
+  assert.ok(allRes[0].qty > 0);
+});
+
+test('computeMonthlyStats aggregates fast and slow moving lenses accurately', () => {
+  const now = new Date('2026-11-15T12:00:00Z').getTime();
+  let state = createInitialInventory();
+  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '10', now).nextData;
+  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '4', now + 1000).nextData; // sold 6
+  state = applyQuantityChange(state, 'plus', '2.00', '0.50', '12', now).nextData; // unsold slow item
+
+  const stats = computeMonthlyStats(state, '2026-11');
+  assert.equal(stats.totalSoldUnits, 6);
+  assert.equal(stats.fastMoving[0].sph, '1.00');
+  assert.equal(stats.fastMoving[0].sold, 6);
+  assert.equal(stats.slowMoving[0].sheetId, 'plus');
+  assert.equal(stats.slowMoving[0].qty, 12);
+});
+
+test('backup serialization and legacy JSON parsing round-trip cleanly', () => {
+  let state = createInitialInventory();
+  state = applyQuantityChange(state, 'minus', 'plano', '0.25', '9', 5000).nextData;
+  state.lowThresholds = { minus: 4, plus: 3, mix: 5 };
+  const json = serializeBackup(state);
+  const restored = parseLegacyOrCurrentBackup(json);
+  assert.equal(restored.sheets.minus.q['plano|0.25'], 9);
+  assert.equal(restored.saleMode, true);
+  assert.deepEqual(restored.lowThresholds, { minus: 4, plus: 3, mix: 5 });
+});
+
+test('computeLowStockAlerts respects per-sheet thresholds and sorts by urgency', () => {
+  let state = createInitialInventory();
+  state.lowThresholds = sanitizeLowThresholds({ minus: 4, plus: 2, mix: 1 });
+  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '3', 1000).nextData; // <= 4 (alert)
+  state = applyQuantityChange(state, 'minus', '1.50', '0.50', '5', 1000).nextData; // > 4 (ok)
+  state = applyQuantityChange(state, 'plus', '2.00', '0.25', '1', 1000).nextData; // <= 2 (critical)
+  state = applyQuantityChange(state, 'mix', '0.50', 'plano', '2', 1000).nextData; // > 1 (ok)
+
+  const alerts = computeLowStockAlerts(state);
+  assert.equal(alerts.length, 2);
+  assert.equal(alerts[0].sheetId, 'plus');
+  assert.equal(alerts[0].qty, 1);
+  assert.equal(alerts[0].severity, 'critical');
+  assert.equal(alerts[1].sheetId, 'minus');
+  assert.equal(alerts[1].qty, 3);
+  assert.equal(alerts[1].severity, 'warning');
+});
+
+test('computeLast30DaysSalesTrend builds 30-day contiguous series and ignores older sales', () => {
+  const refMs = new Date(2026, 10, 25, 14, 0, 0).getTime(); // Nov 25, 2026
+  const oneDayMs = 24 * 60 * 60 * 1000;
+  const sales = [
+    { t: refMs, s: 'minus' as const, r: '1.00', c: '0.25', n: 4 },
+    { t: refMs - 5 * oneDayMs, s: 'plus' as const, r: '2.00', c: '0.50', n: 7 },
+    { t: refMs - 5 * oneDayMs, s: 'mix' as const, r: '0.50', c: '0.25', n: 2 },
+    { t: refMs - 35 * oneDayMs, s: 'minus' as const, r: '3.00', c: '0.50', n: 99 }, // outside 30 days
+  ];
+
+  const trend = computeLast30DaysSalesTrend(sales, refMs);
+  assert.equal(trend.days.length, 30);
+  assert.equal(trend.total30Days, 13);
+  assert.equal(trend.peakDay?.total, 9);
+  assert.equal(trend.peakDay?.plus, 7);
+  assert.equal(trend.peakDay?.mix, 2);
+  assert.equal(trend.days[29].total, 4);
+  assert.equal(trend.days[29].minus, 4);
+});
+
+test('groupFinishedLensesBySheet groups by sheet and sorts prescription powers ascending', () => {
+  let state = createInitialInventory();
+  state = applyQuantityChange(state, 'mix', '2.00', '0.50', '2', 1000).nextData;
+  state = applyQuantityChange(state, 'mix', '2.00', '0.50', '0', 1100).nextData;
+  state = applyQuantityChange(state, 'minus', '1.50', '0.75', '1', 1200).nextData;
+  state = applyQuantityChange(state, 'minus', '1.50', '0.75', '0', 1300).nextData;
+  state = applyQuantityChange(state, 'minus', 'plano', '0.25', '1', 1400).nextData;
+  state = applyQuantityChange(state, 'minus', 'plano', '0.25', '0', 1500).nextData;
+
+  const groups = groupFinishedLensesBySheet(state.finished, state.sheets);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].sheetId, 'minus');
+  assert.equal(groups[0].items[0].r, 'plano');
+  assert.equal(groups[0].items[1].r, '1.50');
+  assert.equal(groups[1].sheetId, 'mix');
+  assert.equal(groups[1].items[0].r, '2.00');
+});
+
+test('computeDetailedInventoryReport aggregates stocked units, low stock flags, and finished count', () => {
+  let state = createInitialInventory();
+  state.lowThresholds = { minus: 3, plus: 2, mix: 2 };
+  state = applyQuantityChange(state, 'minus', '1.00', '0.50', '2', 1000).nextData; // low
+  state = applyQuantityChange(state, 'minus', '0.50', '0.25', '7', 1000).nextData; // ok
+  state = applyQuantityChange(state, 'plus', '2.00', '0.25', '1', 1000).nextData;
+  state = applyQuantityChange(state, 'plus', '2.00', '0.25', '0', 1100).nextData; // finished
+
+  const report = computeDetailedInventoryReport(state);
+  assert.equal(report.totalUnits, 9);
+  assert.equal(report.totalStockedPowers, 2);
+  assert.equal(report.totalLowCount, 1);
+  assert.equal(report.totalFinishedCount, 1);
+
+  const minusGroup = report.groups.find((g) => g.sheetId === 'minus')!;
+  assert.equal(minusGroup.items.length, 2);
+  assert.equal(minusGroup.items[0].sph, '0.50');
+  assert.equal(minusGroup.items[0].isLow, false);
+  assert.equal(minusGroup.items[1].sph, '1.00');
+  assert.equal(minusGroup.items[1].isLow, true);
+});
+
