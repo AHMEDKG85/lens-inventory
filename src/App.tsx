@@ -10,23 +10,31 @@ import {
 } from 'firebase/auth';
 import { CheckCircle2, WifiOff } from 'lucide-react';
 import { auth, googleProvider } from './firebase';
+import { AddSheetModal } from './components/AddSheetModal';
 import { CloudSyncView } from './components/CloudSyncView';
 import { FinishedLensesView } from './components/FinishedLensesView';
 import { MonthlyStatsView } from './components/MonthlyStatsView';
 import { SearchLensesView } from './components/SearchLensesView';
 import { SheetMatrixView } from './components/SheetMatrixView';
 import { TopNav } from './components/TopNav';
-import { useOnlineStatus } from './hooks/useOnlineStatus';
+import {
+  reportNetworkOffline,
+  reportNetworkOnline,
+  useOnlineStatus,
+} from './hooks/useOnlineStatus';
 import {
   pushLocalInventoryToCloud,
   subscribeToCloudInventory,
   syncAxisMutation,
   syncBarcodeMapping,
   syncClearSales,
+  syncCreateCustomSheet,
+  syncDeleteCustomSheet,
   syncDropFinished,
   syncLowThresholds,
   syncQuantityMutation,
   syncRemoveBarcodeMapping,
+  syncRenameSheet,
   syncRestockFinished,
   syncSaleMode,
 } from './services/cloudSync';
@@ -42,13 +50,18 @@ import type {
 } from './types/inventory';
 import {
   addAxisValue,
+  addCustomSheet,
+  type AddSheetOptions,
   applyQuantityChange,
   barcodeDocId,
   buildRedirectBlockedAuthError,
   computeLowStockAlerts,
   createInitialInventory,
+  deleteCustomSheet,
   finishedDocId,
   formatFirebaseAuthError,
+  getOrderedSheetIds,
+  isCoreSheetId,
   isOfflineOrNetworkError,
   linkBarcodeToLens,
   LOCAL_STORAGE_KEY,
@@ -60,6 +73,7 @@ import {
   PENDING_SYNC_STORAGE_KEY,
   type PendingSyncState,
   removeAxisValue,
+  renameSheet,
   sanitizeLowThresholds,
   serializeBackup,
   serializePendingSyncState,
@@ -115,6 +129,8 @@ export default function App() {
   const [authErrorDetails, setAuthErrorDetails] = useState<AuthErrorDetails | null>(null);
   const [pendingSync, setPendingSync] = useState<PendingSyncState>(loadInitialPendingSync);
   const [autoSyncedBanner, setAutoSyncedBanner] = useState(false);
+  const [addSheetOpen, setAddSheetOpen] = useState(false);
+  const [retryTick, setRetryTick] = useState(0);
 
   const authInFlightRef = useRef(false);
   const autoSyncingRef = useRef(false);
@@ -189,48 +205,82 @@ export default function App() {
       }
     });
 
-    // Complete redirect sign-in flow when returning from Google OAuth redirect
-    void getRedirectResult(auth, browserPopupRedirectResolver)
-      .then((cred) => {
-        if (cancelled) return;
-        let pendingRaw: string | null = null;
-        try {
-          pendingRaw = sessionStorage.getItem(PENDING_REDIRECT_AUTH_KEY);
-          sessionStorage.removeItem(PENDING_REDIRECT_AUTH_KEY);
-        } catch {
-          // Ignore storage read errors
-        }
+    // Complete redirect sign-in flow when online and returning from Google OAuth redirect
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      void getRedirectResult(auth, browserPopupRedirectResolver)
+        .then((cred) => {
+          if (cancelled) return;
+          let pendingRaw: string | null = null;
+          try {
+            pendingRaw = sessionStorage.getItem(PENDING_REDIRECT_AUTH_KEY);
+            sessionStorage.removeItem(PENDING_REDIRECT_AUTH_KEY);
+          } catch {
+            // Ignore storage read errors
+          }
 
-        if (cred?.user) {
-          setUser(cred.user);
-          setAuthErrorDetails(null);
-          setActiveTab('cloud');
-          return;
-        }
+          if (cred?.user) {
+            setUser(cred.user);
+            setAuthErrorDetails(null);
+            setActiveTab('cloud');
+            return;
+          }
 
-        if (shouldFlagRedirectSessionLost(pendingRaw, Boolean(auth.currentUser))) {
+          if (shouldFlagRedirectSessionLost(pendingRaw, Boolean(auth.currentUser))) {
+            const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+            setAuthErrorDetails(buildRedirectBlockedAuthError(hostname));
+            setActiveTab('cloud');
+          }
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          let pendingRaw: string | null = null;
+          try {
+            pendingRaw = sessionStorage.getItem(PENDING_REDIRECT_AUTH_KEY);
+            sessionStorage.removeItem(PENDING_REDIRECT_AUTH_KEY);
+          } catch {
+            // Ignore storage errors
+          }
+          if (!navigator.onLine || isOfflineOrNetworkError(err) || !pendingRaw) {
+            return;
+          }
           const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
-          setAuthErrorDetails(buildRedirectBlockedAuthError(hostname));
+          setAuthErrorDetails(formatFirebaseAuthError(err, hostname));
           setActiveTab('cloud');
-        }
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        try {
-          sessionStorage.removeItem(PENDING_REDIRECT_AUTH_KEY);
-        } catch {
-          // Ignore storage errors
-        }
-        const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
-        setAuthErrorDetails(formatFirebaseAuthError(err, hostname));
-        setActiveTab('cloud');
-      });
+        });
+    }
 
     return () => {
       cancelled = true;
       unsubAuth();
     };
   }, []);
+
+  // Automatic retry probe when pending offline edits exist or flaky network dropped
+  useEffect(() => {
+    if (!user) return;
+    if (!pendingSync.pending && isOnline) return;
+
+    const triggerRetry = () => {
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        reportNetworkOnline();
+        setRetryTick((t) => t + 1);
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') triggerRetry();
+    };
+
+    window.addEventListener('focus', triggerRetry);
+    document.addEventListener('visibilitychange', handleVisibility);
+    const interval = window.setInterval(triggerRetry, 15000);
+
+    return () => {
+      window.removeEventListener('focus', triggerRetry);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.clearInterval(interval);
+    };
+  }, [user, pendingSync.pending, isOnline]);
 
   // Real-time Firestore Subscription + Automatic Reconnect Sync
   useEffect(() => {
@@ -264,11 +314,13 @@ export default function App() {
         try {
           await pushLocalInventoryToCloud(user.uid, dataRef.current);
           if (cancelled) return;
+          reportNetworkOnline();
           clearOfflinePending();
           setAutoSyncedBanner(true);
         } catch (err) {
           if (cancelled) return;
           if (!navigator.onLine || isOfflineOrNetworkError(err)) {
+            reportNetworkOffline();
             setSyncStatus('pending');
             return;
           }
@@ -293,12 +345,14 @@ export default function App() {
           },
           onReady: () => {
             if (!cancelled) {
+              reportNetworkOnline();
               setSyncStatus(pendingSyncRef.current.pending ? 'pending' : 'synced');
             }
           },
           onError: (err) => {
             if (!cancelled) {
               if (!navigator.onLine || isOfflineOrNetworkError(err)) {
+                reportNetworkOffline();
                 setSyncStatus(pendingSyncRef.current.pending ? 'pending' : 'offline');
                 setSyncError('');
               } else {
@@ -316,6 +370,7 @@ export default function App() {
       } catch (err) {
         if (!cancelled) {
           if (!navigator.onLine || isOfflineOrNetworkError(err)) {
+            reportNetworkOffline();
             setSyncStatus(pendingSyncRef.current.pending ? 'pending' : 'offline');
             setSyncError('');
           } else {
@@ -332,7 +387,7 @@ export default function App() {
       cancelled = true;
       if (unsubFirestore) unsubFirestore();
     };
-  }, [user, isOnline, clearOfflinePending]);
+  }, [user, isOnline, retryTick, clearOfflinePending]);
 
   const runCloudTask = useCallback(
     async (task: () => Promise<void>) => {
@@ -348,9 +403,11 @@ export default function App() {
       setSyncError('');
       try {
         await task();
+        reportNetworkOnline();
         setSyncStatus('synced');
       } catch (err) {
         if (!navigator.onLine || isOfflineOrNetworkError(err)) {
+          reportNetworkOffline();
           markOfflinePending(user.uid);
           setSyncStatus('pending');
           setSyncError('');
@@ -390,18 +447,95 @@ export default function App() {
 
   const handleUpdateThreshold = useCallback(
     (sheetId: SheetId, value: number) => {
-      const nextThresholds = sanitizeLowThresholds({
-        ...dataRef.current.lowThresholds,
-        [sheetId]: value,
-      });
+      const orderedIds = getOrderedSheetIds(dataRef.current);
+      const nextThresholds = sanitizeLowThresholds(
+        {
+          ...dataRef.current.lowThresholds,
+          [sheetId]: value,
+        },
+        orderedIds,
+      );
       setData((prev) => ({
         ...prev,
         lowThresholds: nextThresholds,
         _t: Date.now(),
       }));
       if (user) {
-        void runCloudTask(() => syncLowThresholds(user.uid, nextThresholds));
+        void runCloudTask(() => syncLowThresholds(user.uid, nextThresholds, orderedIds));
       }
+    },
+    [user, runCloudTask],
+  );
+
+  const handleAddSheet = useCallback(
+    (options: AddSheetOptions) => {
+      const outcome = addCustomSheet(dataRef.current, options);
+      if (!outcome.ok || !outcome.newSheetId || !outcome.newSheet) {
+        return { ok: false, error: outcome.error };
+      }
+
+      setData(outcome.nextData);
+      setHighlight(null);
+      setActiveTab(outcome.newSheetId);
+
+      if (user) {
+        const newId = outcome.newSheetId;
+        const newSheet = outcome.newSheet;
+        const nextOrder = outcome.nextData.sheetOrder;
+        const nextThresholds = outcome.nextData.lowThresholds;
+        void runCloudTask(() =>
+          syncCreateCustomSheet(user.uid, newId, newSheet, nextOrder, nextThresholds),
+        );
+      }
+      return { ok: true };
+    },
+    [user, runCloudTask],
+  );
+
+  const handleRenameSheet = useCallback(
+    (sheetId: SheetId, newName: string) => {
+      const outcome = renameSheet(dataRef.current, sheetId, newName);
+      if (!outcome.ok || !outcome.name) {
+        return { ok: false, error: outcome.error };
+      }
+      setData(outcome.nextData);
+      if (user) {
+        const cleanName = outcome.name;
+        void runCloudTask(() => syncRenameSheet(user.uid, sheetId, cleanName));
+      }
+      return { ok: true };
+    },
+    [user, runCloudTask],
+  );
+
+  const handleDeleteSheet = useCallback(
+    (sheetId: SheetId) => {
+      const outcome = deleteCustomSheet(dataRef.current, sheetId);
+      if (!outcome.ok) {
+        return { ok: false, error: outcome.error };
+      }
+      setData(outcome.nextData);
+      setHighlight(null);
+      setActiveTab((prev) =>
+        prev === sheetId ? outcome.nextData.sheetOrder[0] || 'minus' : prev,
+      );
+      if (user) {
+        const nextOrder = outcome.nextData.sheetOrder;
+        const nextThresholds = outcome.nextData.lowThresholds;
+        const removedFinishedIds = outcome.removedFinishedIds;
+        const removedBarcodeIds = outcome.removedBarcodeIds;
+        void runCloudTask(() =>
+          syncDeleteCustomSheet(
+            user.uid,
+            sheetId,
+            nextOrder,
+            nextThresholds,
+            removedFinishedIds,
+            removedBarcodeIds,
+          ),
+        );
+      }
+      return { ok: true };
     },
     [user, runCloudTask],
   );
@@ -676,6 +810,16 @@ export default function App() {
   );
 
   const lowStockAlerts = useMemo(() => computeLowStockAlerts(data), [data]);
+  const orderedSheetIds = useMemo(() => getOrderedSheetIds(data), [data]);
+  const sheetTabs = useMemo(
+    () => orderedSheetIds.map((id) => ({ id, name: data.sheets[id]?.name || id })),
+    [orderedSheetIds, data.sheets],
+  );
+
+  const activeSheet =
+    activeTab !== 'fin' && activeTab !== 'search' && activeTab !== 'stats' && activeTab !== 'cloud'
+      ? data.sheets[activeTab]
+      : undefined;
 
   const selectTab = (tab: TabId) => {
     setHighlight(null);
@@ -687,6 +831,8 @@ export default function App() {
       <TopNav
         activeTab={activeTab}
         onSelectTab={selectTab}
+        sheetTabs={sheetTabs}
+        onOpenAddSheet={() => setAddSheetOpen(true)}
         finishedCount={data.finished.length}
         lowAlertCount={lowStockAlerts.length}
         theme={theme}
@@ -698,17 +844,20 @@ export default function App() {
       />
 
       <main className="max-w-[1440px] mx-auto px-3 sm:px-6 py-4 sm:py-6 print:max-w-none print:px-0 print:py-0">
-        {(activeTab === 'minus' || activeTab === 'plus' || activeTab === 'mix') && (
+        {activeSheet && (
           <SheetMatrixView
             sheetId={activeTab}
-            sheet={data.sheets[activeTab]}
+            sheet={activeSheet}
+            isCoreSheet={isCoreSheetId(activeTab)}
             saleMode={data.saleMode}
-            lowThreshold={data.lowThresholds[activeTab]}
+            lowThreshold={data.lowThresholds[activeTab] ?? 2}
             highlight={highlight}
             onToggleSaleMode={handleToggleSaleMode}
             onQuantityChange={handleQuantityChange}
             onAddAxis={handleAddAxis}
             onRemoveAxis={handleRemoveAxis}
+            onRenameSheet={handleRenameSheet}
+            onDeleteSheet={handleDeleteSheet}
           />
         )}
 
@@ -759,6 +908,13 @@ export default function App() {
           />
         )}
       </main>
+
+      <AddSheetModal
+        isOpen={addSheetOpen}
+        existingSheets={sheetTabs}
+        onClose={() => setAddSheetOpen(false)}
+        onCreate={handleAddSheet}
+      />
 
       {!isOnline && (
         <div

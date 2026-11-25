@@ -18,7 +18,11 @@
         },
         "lowThresholds": {
           "type": "object",
-          "description": "Minimum stock thresholds per lens type (minus, plus, mix) for low-stock alerts."
+          "description": "Minimum stock thresholds per lens sheet ID (up to 30) for low-stock alerts."
+        },
+        "sheetOrder": {
+          "type": "array",
+          "description": "Ordered list of sheet IDs belonging to the workspace (up to 30)."
         },
         "createdAt": {
           "type": "string",
@@ -47,7 +51,9 @@
         },
         "sheetId": {
           "type": "string",
-          "enum": ["minus", "plus", "mix"],
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
           "description": "Identifier of the lens category sheet."
         },
         "name": {
@@ -95,7 +101,9 @@
         },
         "sheetId": {
           "type": "string",
-          "enum": ["minus", "plus", "mix"],
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
           "description": "Sheet identifier."
         },
         "sph": {
@@ -136,7 +144,9 @@
         },
         "sheetId": {
           "type": "string",
-          "enum": ["minus", "plus", "mix"],
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
           "description": "Sheet identifier."
         },
         "sph": {
@@ -187,7 +197,9 @@
         },
         "sheetId": {
           "type": "string",
-          "enum": ["minus", "plus", "mix"],
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
           "description": "Sheet identifier."
         },
         "sph": {
@@ -231,7 +243,7 @@
       "schema": {
         "$ref": "#/entities/LensSheet"
       },
-      "description": "Prescription matrix sheets (minus, plus, mix) belonging to an inventory workspace."
+      "description": "Prescription matrix sheets (core and user-created custom sheets) belonging to an inventory workspace."
     },
     "/inventories/{inventoryId}/finished/{itemId}": {
       "schema": {

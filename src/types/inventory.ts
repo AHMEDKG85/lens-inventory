@@ -1,6 +1,10 @@
-export type SheetId = 'minus' | 'plus' | 'mix';
+export type CoreSheetId = 'minus' | 'plus' | 'mix';
 
-export type TabId = SheetId | 'fin' | 'search' | 'stats' | 'cloud';
+export type SheetId = string;
+
+export type ReservedTabId = 'fin' | 'search' | 'stats' | 'cloud';
+
+export type TabId = SheetId | ReservedTabId;
 
 export type LowThresholds = Record<SheetId, number>;
 
@@ -39,6 +43,7 @@ export interface BarcodeMapping {
 
 export interface InventoryData {
   sheets: Record<SheetId, LensSheet>;
+  sheetOrder: SheetId[];
   finished: FinishedLens[];
   sales: SaleRecord[];
   saleMode: boolean;
@@ -85,6 +90,7 @@ export interface CellHighlight {
 
 export type AxisType = 'row' | 'col';
 export type AxisMode = 'add' | 'del';
+export type SheetTemplateType = 'standard' | 'copy' | 'minimal';
 
 export type SyncStatus =
   | 'local'
@@ -140,6 +146,7 @@ export interface DailySalesPoint {
   minus: number;
   plus: number;
   mix: number;
+  bySheet: Record<SheetId, number>;
 }
 
 export interface SalesTrend30DaysResult {
@@ -182,4 +189,5 @@ export interface FinishedPrintGroup {
   sheetName: string;
   items: FinishedLens[];
 }
+
 

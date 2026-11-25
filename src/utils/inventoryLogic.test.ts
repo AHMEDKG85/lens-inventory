@@ -2,16 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   addAxisValue,
+  addCustomSheet,
   applyQuantityChange,
   barcodeDocId,
+  buildLensQRPayload,
   buildRedirectBlockedAuthError,
   computeDetailedInventoryReport,
   computeLast30DaysSalesTrend,
   computeLowStockAlerts,
   computeMonthlyStats,
   createInitialInventory,
+  deleteCustomSheet,
   finishedDocId,
   formatFirebaseAuthError,
+  getOrderedSheetIds,
   groupFinishedLensesBySheet,
   isOfflineOrNetworkError,
   linkBarcodeToLens,
@@ -22,6 +26,7 @@ import {
   parsePendingSyncState,
   parseStructuredLensBarcode,
   removeAxisValue,
+  renameSheet,
   resolveBarcodeLookup,
   sanitizeLowThresholds,
   searchLenses,
@@ -325,4 +330,67 @@ test('pending offline sync state round-trips and detects offline/network errors'
   assert.equal(isOfflineOrNetworkError(new Error('Missing or insufficient permissions')), false);
 });
 
+test('custom user pages (-b.n) support creation, rename, search, QR, thresholds, backup, and deletion', () => {
+  let state = createInitialInventory();
+  const added = addCustomSheet(state, { name: '-b.n', template: 'standard', lowThreshold: 5 }, 1000);
+  assert.equal(added.ok, true);
+  assert.ok(added.newSheetId);
+  const customId = added.newSheetId!;
+  state = added.nextData;
+
+  assert.equal(state.sheets[customId].name, '-b.n');
+  assert.equal(state.lowThresholds[customId], 5);
+  assert.equal(getOrderedSheetIds(state).includes(customId), true);
+
+  // Duplicate name blocked
+  const dup = addCustomSheet(state, { name: ' -B.N ' });
+  assert.equal(dup.ok, false);
+
+  // Quantity mutation & search on custom sheet
+  state = applyQuantityChange(state, customId, '1.25', '0.50', '3', 2000).nextData;
+  const searchRes = searchLenses(state, '1.25', '0.50', customId);
+  assert.equal(searchRes.length, 1);
+  assert.equal(searchRes[0].sheetId, customId);
+  assert.equal(searchRes[0].qty, 3);
+
+  // Low stock alert triggered because threshold is 5
+  const alerts = computeLowStockAlerts(state);
+  assert.equal(alerts.some((a) => a.sheetId === customId && a.qty === 3), true);
+
+  // QR generation + parsing for custom sheet (JSON, URL query, and custom sheet name text)
+  const qrPayload = buildLensQRPayload(customId, '1.25', '0.50');
+  const qrLookup = resolveBarcodeLookup(state, qrPayload);
+  assert.equal(qrLookup.kind, 'matched');
+  if (qrLookup.kind === 'matched') {
+    assert.equal(qrLookup.sheetId, customId);
+    assert.equal(qrLookup.qty, 3);
+  }
+
+  assert.deepEqual(
+    parseStructuredLensBarcode('https://lenses.app/item?sheet=-b.n&sph=1.25&cyl=0.50', state),
+    { sheetId: customId, sph: '1.25', cyl: '0.50' },
+  );
+  assert.deepEqual(parseStructuredLensBarcode('-b.n 1.25 / 0.50', state), {
+    sheetId: customId,
+    sph: '1.25',
+    cyl: '0.50',
+  });
+
+  // Backup round-trip preserves custom sheet
+  const restored = parseLegacyOrCurrentBackup(serializeBackup(state));
+  assert.equal(restored.sheets[customId]?.name, '-b.n');
+  assert.equal(restored.sheets[customId]?.q['1.25|0.50'], 3);
+  assert.equal(restored.lowThresholds[customId], 5);
+
+  // Rename custom sheet
+  const renamed = renameSheet(state, customId, '-b.n coated');
+  assert.equal(renamed.ok, true);
+  assert.equal(renamed.nextData.sheets[customId].name, '-b.n coated');
+
+  // Delete custom sheet cleans up cleanly
+  const deleted = deleteCustomSheet(renamed.nextData, customId);
+  assert.equal(deleted.ok, true);
+  assert.equal(deleted.nextData.sheets[customId], undefined);
+  assert.equal(getOrderedSheetIds(deleted.nextData).includes(customId), false);
+});
 

@@ -14,6 +14,7 @@ import {
   computeLast30DaysSalesTrend,
   computeMonthlyStats,
   formatLensName,
+  getOrderedSheetIds,
   toLocalYearMonth,
 } from '../utils/inventoryLogic';
 
@@ -25,11 +26,13 @@ interface MonthlyStatsViewProps {
 interface ChartTooltipProps {
   active?: boolean;
   payload?: Array<{ payload: DailySalesPoint }>;
+  data: InventoryData;
 }
 
-function SalesTrendTooltip({ active, payload }: ChartTooltipProps) {
+function SalesTrendTooltip({ active, payload, data }: ChartTooltipProps) {
   if (!active || !payload || payload.length === 0) return null;
   const point = payload[0].payload;
+  const orderedIds = getOrderedSheetIds(data);
   return (
     <div
       dir="rtl"
@@ -45,18 +48,16 @@ function SalesTrendTooltip({ active, payload }: ChartTooltipProps) {
         </strong>
       </div>
       <div className="pt-1 border-t border-slate-100 dark:border-slate-800 space-y-0.5 text-[11px] text-slate-600 dark:text-slate-300">
-        <div className="flex items-center justify-between gap-4">
-          <span dir="ltr">(-) B-N</span>
-          <span className="font-mono tabular-nums">{point.minus}</span>
-        </div>
-        <div className="flex items-center justify-between gap-4">
-          <span dir="ltr">(+) B-N</span>
-          <span className="font-mono tabular-nums">{point.plus}</span>
-        </div>
-        <div className="flex items-center justify-between gap-4">
-          <span dir="ltr">Mix</span>
-          <span className="font-mono tabular-nums">{point.mix}</span>
-        </div>
+        {orderedIds.map((id) => {
+          const val = point.bySheet?.[id] ?? 0;
+          if (val <= 0 && !['minus', 'plus', 'mix'].includes(id)) return null;
+          return (
+            <div key={id} className="flex items-center justify-between gap-4">
+              <span dir="auto">{data.sheets[id]?.name || id}</span>
+              <span className="font-mono tabular-nums">{val}</span>
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -217,7 +218,7 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
                   axisLine={false}
                   width={36}
                 />
-                <Tooltip content={<SalesTrendTooltip />} />
+                <Tooltip content={<SalesTrendTooltip data={data} />} />
                 <Area
                   type="monotone"
                   dataKey="total"
@@ -283,7 +284,7 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
                     <tr key={`${item.sheetId}|${item.sph}|${item.cyl}`}>
                       <td className="px-4 py-2.5 font-mono text-slate-900 dark:text-slate-100" dir="ltr">
                         <div className="text-right">
-                          {formatLensName(data.sheets[item.sheetId].name, item.sph, item.cyl)}
+                          {formatLensName(data.sheets[item.sheetId]?.name || item.sheetId, item.sph, item.cyl)}
                         </div>
                       </td>
                       <td className="px-4 py-2.5 font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-400">
@@ -325,7 +326,7 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
                     <tr key={`${item.sheetId}|${item.sph}|${item.cyl}`}>
                       <td className="px-4 py-2.5 font-mono text-slate-900 dark:text-slate-100" dir="ltr">
                         <div className="text-right">
-                          {formatLensName(data.sheets[item.sheetId].name, item.sph, item.cyl)}
+                          {formatLensName(data.sheets[item.sheetId]?.name || item.sheetId, item.sph, item.cyl)}
                         </div>
                       </td>
                       <td className="px-4 py-2.5 font-mono tabular-nums text-slate-700 dark:text-slate-300">

@@ -21,9 +21,10 @@ import type {
 } from '../types/inventory';
 import {
   computeDetailedInventoryReport,
+  DEFAULT_SHEET_THRESHOLD,
   formatLensName,
+  getOrderedSheetIds,
   groupFinishedLensesBySheet,
-  SHEET_IDS,
 } from '../utils/inventoryLogic';
 
 interface FinishedLensesViewProps {
@@ -55,10 +56,13 @@ export function FinishedLensesView({
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [restockInputs, setRestockInputs] = useState<Record<string, string>>({});
   const [restockErrors, setRestockErrors] = useState<Record<string, string>>({});
-  const [thresholdDrafts, setThresholdDrafts] = useState<Record<SheetId, string>>({
-    minus: String(lowThresholds.minus),
-    plus: String(lowThresholds.plus),
-    mix: String(lowThresholds.mix),
+  const orderedSheetIds = useMemo(() => getOrderedSheetIds(data), [data]);
+  const [thresholdDrafts, setThresholdDrafts] = useState<Record<SheetId, string>>(() => {
+    const initial: Record<SheetId, string> = {};
+    for (const id of orderedSheetIds) {
+      initial[id] = String(lowThresholds[id] ?? DEFAULT_SHEET_THRESHOLD);
+    }
+    return initial;
   });
 
   const [printMode, setPrintMode] = useState<PrintMode>('detailed');
@@ -67,17 +71,17 @@ export function FinishedLensesView({
   );
 
   useEffect(() => {
-    setThresholdDrafts({
-      minus: String(lowThresholds.minus),
-      plus: String(lowThresholds.plus),
-      mix: String(lowThresholds.mix),
-    });
-  }, [lowThresholds.minus, lowThresholds.plus, lowThresholds.mix]);
+    const next: Record<SheetId, string> = {};
+    for (const id of orderedSheetIds) {
+      next[id] = String(lowThresholds[id] ?? DEFAULT_SHEET_THRESHOLD);
+    }
+    setThresholdDrafts(next);
+  }, [orderedSheetIds, lowThresholds]);
 
   const detailedReport = useMemo(() => computeDetailedInventoryReport(data), [data]);
   const finishedGroups = useMemo(
-    () => groupFinishedLensesBySheet(finished, sheets),
-    [finished, sheets],
+    () => groupFinishedLensesBySheet(finished, sheets, data.sheetOrder),
+    [finished, sheets, data.sheetOrder],
   );
 
   const keyOf = (s: SheetId, r: string, c: string) => `${s}|${r}|${c}`;
@@ -225,7 +229,7 @@ export function FinishedLensesView({
             يظهر التنبيه تلقائيًا لأي عدسة متوفرة تقل كميتها عن الحد الأدنى المحدد أو تساويه.
           </p>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            {SHEET_IDS.map((sId) => {
+            {orderedSheetIds.map((sId) => {
               const sheetName = sheets[sId]?.name || sId;
               const inputId = `threshold-${sId}`;
               return (
@@ -235,7 +239,7 @@ export function FinishedLensesView({
                 >
                   <label
                     htmlFor={inputId}
-                    dir="ltr"
+                    dir="auto"
                     className="text-sm font-mono font-semibold text-slate-800 dark:text-slate-100 whitespace-nowrap"
                   >
                     {sheetName}
@@ -249,7 +253,7 @@ export function FinishedLensesView({
                       max={1000}
                       inputMode="numeric"
                       aria-label={`الحد الأدنى لعدسات ${sheetName}`}
-                      value={thresholdDrafts[sId]}
+                      value={thresholdDrafts[sId] ?? String(lowThresholds[sId] ?? DEFAULT_SHEET_THRESHOLD)}
                       onChange={(e) => handleThresholdChange(sId, e.target.value)}
                       onBlur={() => handleThresholdBlur(sId)}
                       onKeyDown={(e) => {

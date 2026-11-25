@@ -1,16 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BrowserMultiFormatReader, type IScannerControls } from '@zxing/browser';
+import {
+  BrowserMultiFormatReader,
+  BrowserQRCodeSvgWriter,
+  type IScannerControls,
+} from '@zxing/browser';
 import {
   AlertTriangle,
   ArrowUpLeft,
   Camera,
   CheckCircle2,
+  Download,
   ImageUp,
   Link2,
   Minus,
   Plus,
+  QrCode,
   RefreshCw,
-  ScanBarcode,
   Search,
   ShoppingBag,
   Trash2,
@@ -18,13 +23,15 @@ import {
 } from 'lucide-react';
 import type { InventoryData, SheetId } from '../types/inventory';
 import {
+  buildLensQRPayload,
   cellKey,
+  DEFAULT_SHEET_THRESHOLD,
   formatLensName,
+  getOrderedSheetIds,
   normalizeBarcodeValue,
   resolveBarcodeLookup,
   sanitizeLowThresholds,
   searchLenses,
-  SHEET_IDS,
 } from '../utils/inventoryLogic';
 
 interface SearchLensesViewProps {
@@ -88,18 +95,23 @@ export function SearchLensesView({
   const [manualBarcode, setManualBarcode] = useState('');
   const [scanFeedback, setScanFeedback] = useState('');
 
+  const orderedSheetIds = useMemo(() => getOrderedSheetIds(data), [data]);
+  const defaultSheetId = orderedSheetIds[0] || 'minus';
+
   const [selectedLens, setSelectedLens] = useState<SelectedLensTarget | null>(null);
   const [qtyDraft, setQtyDraft] = useState('');
   const [qtyNotice, setQtyNotice] = useState('');
+  const [showQrSticker, setShowQrSticker] = useState(false);
 
   const [unlinkedCode, setUnlinkedCode] = useState('');
-  const [linkSheet, setLinkSheet] = useState<SheetId>('minus');
-  const [linkSph, setLinkSph] = useState(() => data.sheets.minus.rows[0] || 'plano');
-  const [linkCyl, setLinkCyl] = useState(() => data.sheets.minus.cols[0] || 'plano');
+  const [linkSheet, setLinkSheet] = useState<SheetId>(defaultSheetId);
+  const [linkSph, setLinkSph] = useState(() => data.sheets[defaultSheetId]?.rows[0] || 'plano');
+  const [linkCyl, setLinkCyl] = useState(() => data.sheets[defaultSheetId]?.cols[0] || 'plano');
   const [linkError, setLinkError] = useState('');
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const qrContainerRef = useRef<HTMLDivElement>(null);
   const controlsRef = useRef<IScannerControls | null>(null);
   const lastScanRef = useRef<{ code: string; at: number }>({ code: '', at: 0 });
 
@@ -155,17 +167,17 @@ export function SearchLensesView({
         setSheetFilter(lookup.sheetId);
         setSphQuery(lookup.sph);
         setCylQuery(lookup.cyl);
-        setScanFeedback(`تم التعرف على الباركود: ${lookup.code}`);
+        setScanFeedback(`تم التعرف على الكود: ${lookup.code}`);
         stopCamera();
         setScannerOpen(false);
       } else if (lookup.kind === 'unlinked') {
         setSelectedLens(null);
         setUnlinkedCode(lookup.code);
-        const fallbackSheet: SheetId = 'minus';
+        const fallbackSheet = getOrderedSheetIds(dataRef.current)[0] || 'minus';
         setLinkSheet(fallbackSheet);
-        setLinkSph(dataRef.current.sheets[fallbackSheet].rows[0] || 'plano');
-        setLinkCyl(dataRef.current.sheets[fallbackSheet].cols[0] || 'plano');
-        setScanFeedback(`تم مسح الباركود (${lookup.code}) — غير مرتبط بمقاس بعد`);
+        setLinkSph(dataRef.current.sheets[fallbackSheet]?.rows[0] || 'plano');
+        setLinkCyl(dataRef.current.sheets[fallbackSheet]?.cols[0] || 'plano');
+        setScanFeedback(`تم مسح الكود (${lookup.code}) — غير مرتبط بمقاس بعد`);
         stopCamera();
         setScannerOpen(false);
       }
@@ -264,7 +276,8 @@ export function SearchLensesView({
         f.r === selectedLens.sph &&
         f.c === selectedLens.cyl,
     );
-    const threshold = sanitizeLowThresholds(data.lowThresholds)[selectedLens.sheetId];
+    const thresholds = sanitizeLowThresholds(data.lowThresholds, orderedSheetIds);
+    const threshold = thresholds[selectedLens.sheetId] ?? DEFAULT_SHEET_THRESHOLD;
     return {
       ...selectedLens,
       sheetName: sheet.name,
@@ -273,11 +286,13 @@ export function SearchLensesView({
       threshold,
       isLow: qty > 0 && qty <= threshold,
     };
-  }, [data, selectedLens]);
+  }, [data, orderedSheetIds, selectedLens]);
 
   useEffect(() => {
     if (activeLensDetails) {
       setQtyDraft(String(activeLensDetails.qty));
+    } else {
+      setShowQrSticker(false);
     }
   }, [
     activeLensDetails?.sheetId,
@@ -285,6 +300,48 @@ export function SearchLensesView({
     activeLensDetails?.cyl,
     activeLensDetails?.qty,
   ]);
+
+  const qrPayload = useMemo(() => {
+    if (!activeLensDetails) return '';
+    return buildLensQRPayload(
+      activeLensDetails.sheetId,
+      activeLensDetails.sph,
+      activeLensDetails.cyl,
+    );
+  }, [activeLensDetails]);
+
+  useEffect(() => {
+    const el = qrContainerRef.current;
+    if (!el) return;
+    if (!showQrSticker || !qrPayload) {
+      el.replaceChildren();
+      return;
+    }
+    const writer = new BrowserQRCodeSvgWriter();
+    const svgEl = writer.write(qrPayload, 168, 168);
+    svgEl.setAttribute('role', 'img');
+    svgEl.setAttribute('aria-label', `رمز QR للعدسة ${activeLensDetails?.sheetName || ''} ${activeLensDetails?.sph || ''} / ${activeLensDetails?.cyl || ''}`);
+    svgEl.style.width = '168px';
+    svgEl.style.height = '168px';
+    el.replaceChildren(svgEl);
+  }, [showQrSticker, qrPayload, activeLensDetails?.sheetName, activeLensDetails?.sph, activeLensDetails?.cyl]);
+
+  const handleDownloadQrSvg = () => {
+    if (!qrPayload || !activeLensDetails) return;
+    const writer = new BrowserQRCodeSvgWriter();
+    const svgEl = writer.write(qrPayload, 256, 256);
+    if (!svgEl.getAttribute('xmlns')) {
+      svgEl.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+    }
+    const serialized = new XMLSerializer().serializeToString(svgEl);
+    const blob = new Blob([serialized], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `lens-qr-${activeLensDetails.sheetId}-${activeLensDetails.sph}-${activeLensDetails.cyl}.svg`;
+    anchor.click();
+    URL.revokeObjectURL(url);
+  };
 
   const handleCycleCamera = () => {
     if (devices.length < 2) return;
@@ -373,10 +430,10 @@ export function SearchLensesView({
     <section className="space-y-4 max-w-4xl">
       <div className="space-y-1">
         <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100">
-          بحث سريع عن عدسة
+          بحث سريع عن عدسة (QR / باركود)
         </h1>
         <p className="text-sm text-slate-500 dark:text-slate-400">
-          اكتب SPH أو CYL أو امسح باركود عبوة العدسة بالكاميرا للوصول السريع لتفاصيلها وتحديث الكمية مباشرة.
+          اكتب SPH أو CYL أو امسح كود QR أو باركود عبوة العدسة بالكاميرا أو من صورة للوصول السريع لتفاصيلها وتحديث الكمية مباشرة.
         </p>
       </div>
 
@@ -424,9 +481,9 @@ export function SearchLensesView({
               className="px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-500"
             >
               <option value="all">كل الأنواع</option>
-              {SHEET_IDS.map((id) => (
+              {orderedSheetIds.map((id) => (
                 <option key={id} value={id}>
-                  {data.sheets[id].name}
+                  {data.sheets[id]?.name || id}
                 </option>
               ))}
             </select>
@@ -440,7 +497,7 @@ export function SearchLensesView({
             setScannerOpen((prev) => !prev);
           }}
           aria-expanded={scannerOpen}
-          aria-label="مسح باركود بالكاميرا"
+          aria-label="مسح QR أو باركود بالكاميرا"
           className={`inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
             scannerOpen
               ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
@@ -448,21 +505,21 @@ export function SearchLensesView({
           }`}
         >
           <Camera className="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span>{scannerOpen ? 'إغلاق الماسح' : 'مسح باركود بالكاميرا'}</span>
+          <span>{scannerOpen ? 'إغلاق الماسح' : 'مسح QR / باركود بالكاميرا'}</span>
         </button>
       </div>
 
-      {/* Camera Barcode Scanner Panel */}
+      {/* Camera QR & Barcode Scanner Panel */}
       {scannerOpen && (
         <div
-          aria-label="ماسح الباركود بالكاميرا"
+          aria-label="ماسح QR والباركود بالكاميرا"
           className="bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-900/70 rounded-xl p-4 space-y-4"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <ScanBarcode className="w-5 h-5 text-blue-600 dark:text-blue-400 shrink-0" aria-hidden="true" />
+              <QrCode className="w-5 h-5 text-blue-600 dark:text-blue-400 shrink-0" aria-hidden="true" />
               <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
-                توجيه الكاميرا نحو باركود العدسة
+                توجيه الكاميرا نحو كود QR أو باركود العدسة
               </h2>
             </div>
 
@@ -537,13 +594,13 @@ export function SearchLensesView({
               <input
                 type="text"
                 dir="ltr"
-                aria-label="إدخال كود الباركود يدويًا"
+                aria-label="إدخال كود QR أو باركود يدويًا"
                 value={manualBarcode}
                 onChange={(e) => setManualBarcode(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') handleResolvedCode(manualBarcode);
                 }}
-                placeholder="أو اكتب / امسح بجهاز الباركود (مثال: 6221034567890 أو -1.25/0.50)"
+                placeholder='أو أدخل كود QR / باركود (مثال: 6221034567890 أو -b.n 1.25/0.50)'
                 className="w-full px-3 py-2 text-xs sm:text-sm font-mono bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-500"
               />
               <button
@@ -623,9 +680,9 @@ export function SearchLensesView({
                 }}
                 className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-500"
               >
-                {SHEET_IDS.map((id) => (
+                {orderedSheetIds.map((id) => (
                   <option key={id} value={id}>
-                    {data.sheets[id].name}
+                    {data.sheets[id]?.name || id}
                   </option>
                 ))}
               </select>
@@ -642,7 +699,7 @@ export function SearchLensesView({
                 onChange={(e) => setLinkSph(e.target.value)}
                 className="w-full px-3 py-2 text-sm font-mono bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-500"
               >
-                {data.sheets[linkSheet].rows.map((r) => (
+                {(data.sheets[linkSheet]?.rows || ['plano']).map((r) => (
                   <option key={r} value={r}>
                     {r}
                   </option>
@@ -661,7 +718,7 @@ export function SearchLensesView({
                 onChange={(e) => setLinkCyl(e.target.value)}
                 className="w-full px-3 py-2 text-sm font-mono bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-500"
               >
-                {data.sheets[linkSheet].cols.map((c) => (
+                {(data.sheets[linkSheet]?.cols || ['plano']).map((c) => (
                   <option key={c} value={c}>
                     {c}
                   </option>
@@ -750,7 +807,16 @@ export function SearchLensesView({
               )}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowQrSticker((prev) => !prev)}
+                aria-expanded={showQrSticker}
+                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs sm:text-sm font-medium border border-slate-200 dark:border-slate-700 hover:border-blue-500 rounded-lg transition-colors whitespace-nowrap"
+              >
+                <QrCode className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                <span>{showQrSticker ? 'إخفاء QR' : 'عرض كود QR'}</span>
+              </button>
               <button
                 type="button"
                 onClick={() =>
@@ -769,6 +835,7 @@ export function SearchLensesView({
                 type="button"
                 onClick={() => {
                   setSelectedLens(null);
+                  setShowQrSticker(false);
                   setQtyNotice('');
                   setScanFeedback('');
                 }}
@@ -779,6 +846,33 @@ export function SearchLensesView({
               </button>
             </div>
           </div>
+
+          {showQrSticker && (
+            <div className="flex flex-col sm:flex-row items-center gap-4 p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+              <div
+                ref={qrContainerRef}
+                className="p-2.5 bg-white rounded-lg border border-slate-200 shrink-0"
+              />
+              <div className="space-y-2 text-center sm:text-right">
+                <div className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                  ملصق QR الخاص بهذا المقاس
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm">
+                  يمكنك تنزيل رمز QR وطباعته على عبوة العدسة أو الدرج، وعند مسحه بالكاميرا ستظهر تفاصيل هذا المقاس فورًا حتى بدون إنترنت.
+                </p>
+                <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
+                  <button
+                    type="button"
+                    onClick={handleDownloadQrSvg}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs sm:text-sm font-medium bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:bg-slate-800 dark:hover:bg-slate-200 rounded-lg transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>تنزيل QR (SVG)</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-2">
@@ -851,7 +945,7 @@ export function SearchLensesView({
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-8 text-center space-y-2">
           <Search className="w-8 h-8 text-slate-400 mx-auto" aria-hidden="true" />
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            ابدأ بكتابة مقاس العدسة أو اضغط &quot;مسح باركود بالكاميرا&quot; لعرض التفاصيل وتحديث الكمية فورًا.
+            ابدأ بكتابة مقاس العدسة أو اضغط &quot;مسح QR / باركود بالكاميرا&quot; لعرض التفاصيل وتحديث الكمية فورًا.
           </p>
         </div>
       ) : results.length === 0 ? (
@@ -875,7 +969,7 @@ export function SearchLensesView({
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
                   {results.slice(0, 60).map((item) => {
                     const name = formatLensName(
-                      data.sheets[item.sheetId].name,
+                      data.sheets[item.sheetId]?.name || item.sheetId,
                       item.sph,
                       item.cyl,
                     );

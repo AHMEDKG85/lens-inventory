@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Cloud,
@@ -54,6 +54,16 @@ export function CloudSyncView({
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [copiedDomain, setCopiedDomain] = useState(false);
+  const [offlineReady, setOfflineReady] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return Boolean(window.__PWA_OFFLINE_READY__ || navigator.serviceWorker?.controller);
+  });
+
+  useEffect(() => {
+    const handleReady = () => setOfflineReady(true);
+    window.addEventListener('pwa-offline-ready', handleReady);
+    return () => window.removeEventListener('pwa-offline-ready', handleReady);
+  }, []);
 
   const firebaseAuthSettingsUrl = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`;
   const isEmbeddedIframe =
@@ -210,7 +220,14 @@ export function CloudSyncView({
 
         {!isOnline && (
           <div className="text-xs sm:text-sm p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200 leading-relaxed">
-            الإنترنت غير متصل حاليًا. يمكنك متابعة البيع وتعديل الكميات ومسح الباركود بشكل طبيعي، وسيُحفظ كل شيء على الجهاز ويتم رفعه تلقائيًا بمجرد عودة الإنترنت.
+            الإنترنت غير متصل حاليًا. يمكنك متابعة البيع، وتعديل الكميات، وإضافة صفحات جديدة، ومسح QR والباركود بشكل طبيعي، وسيُحفظ كل شيء على الجهاز وتتم مزامنته تلقائيًا بمجرد عودة الإنترنت.
+          </div>
+        )}
+
+        {offlineReady && (
+          <div className="flex items-center gap-2 text-xs text-emerald-700 dark:text-emerald-300 bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/60 px-3 py-2 rounded-lg">
+            <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>التطبيق مخزّن على الجهاز وجاهز للفتح والعمل بالكامل بدون إنترنت (أوفلاين).</span>
           </div>
         )}
 

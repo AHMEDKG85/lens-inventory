@@ -19,12 +19,17 @@ import type {
   SearchResultItem,
   SheetId,
   SheetInventoryReportGroup,
+  SheetTemplateType,
   StockedLensPrintItem,
 } from '../types/inventory';
 
 export const LOCAL_STORAGE_KEY = 'lens_inventory_v1';
 export const THEME_STORAGE_KEY = 'lens_theme';
 export const SHEET_IDS: SheetId[] = ['minus', 'plus', 'mix'];
+export const CORE_SHEET_IDS: readonly string[] = ['minus', 'plus', 'mix'];
+export const RESERVED_TAB_IDS: readonly string[] = ['fin', 'search', 'stats', 'cloud'];
+export const MAX_SHEETS = 30;
+export const DEFAULT_SHEET_THRESHOLD = 2;
 export const DEFAULT_LOW_THRESHOLDS: LowThresholds = {
   minus: 2,
   plus: 2,
@@ -32,6 +37,53 @@ export const DEFAULT_LOW_THRESHOLDS: LowThresholds = {
 };
 
 const ARABIC_DIGITS = '٠١٢٣٤٥٦٧٨٩';
+
+export function isCoreSheetId(sheetId: string): boolean {
+  return CORE_SHEET_IDS.includes(sheetId);
+}
+
+export function isValidSheetIdFormat(sheetId: string): boolean {
+  return (
+    typeof sheetId === 'string' &&
+    sheetId.length >= 1 &&
+    sheetId.length <= 64 &&
+    /^[a-zA-Z0-9_-]+$/.test(sheetId) &&
+    !RESERVED_TAB_IDS.includes(sheetId)
+  );
+}
+
+export function getOrderedSheetIds(
+  data: Pick<InventoryData, 'sheets'> & { sheetOrder?: SheetId[] },
+): SheetId[] {
+  const available = Object.keys(data.sheets || {}).filter((id) => isValidSheetIdFormat(id));
+  const seen = new Set<SheetId>();
+  const ordered: SheetId[] = [];
+
+  if (Array.isArray(data.sheetOrder)) {
+    for (const id of data.sheetOrder) {
+      if (id in data.sheets && !seen.has(id) && isValidSheetIdFormat(id)) {
+        seen.add(id);
+        ordered.push(id);
+      }
+    }
+  }
+
+  for (const coreId of SHEET_IDS) {
+    if (coreId in data.sheets && !seen.has(coreId)) {
+      seen.add(coreId);
+      ordered.push(coreId);
+    }
+  }
+
+  for (const id of available) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      ordered.push(id);
+    }
+  }
+
+  return ordered;
+}
 
 export function makeAxisRange(start: number, end: number, step: number): string[] {
   const result: string[] = [];
@@ -51,28 +103,262 @@ export function createDefaultSheets(): Record<SheetId, LensSheet> {
   };
 }
 
-export function sanitizeLowThresholds(input?: Partial<Record<SheetId, unknown>> | null): LowThresholds {
+export function sanitizeLowThresholds(
+  input?: Partial<Record<SheetId, unknown>> | null,
+  sheetIds: SheetId[] = SHEET_IDS,
+): LowThresholds {
   const clamp = (val: unknown, fallback: number) => {
     const n = Math.floor(Number(val));
     if (!Number.isFinite(n) || n < 1) return fallback;
     return Math.min(1000, n);
   };
-  return {
-    minus: clamp(input?.minus, DEFAULT_LOW_THRESHOLDS.minus),
-    plus: clamp(input?.plus, DEFAULT_LOW_THRESHOLDS.plus),
-    mix: clamp(input?.mix, DEFAULT_LOW_THRESHOLDS.mix),
-  };
+
+  const result: LowThresholds = {};
+  const allKeys = new Set<string>([...sheetIds, ...Object.keys(input || {})]);
+
+  for (const id of allKeys) {
+    if (!isValidSheetIdFormat(id)) continue;
+    const fallback = DEFAULT_LOW_THRESHOLDS[id] ?? DEFAULT_SHEET_THRESHOLD;
+    if (sheetIds.includes(id) || (input && id in input)) {
+      result[id] = clamp(input?.[id], fallback);
+    }
+  }
+  return result;
 }
 
 export function createInitialInventory(): InventoryData {
   return {
     sheets: createDefaultSheets(),
+    sheetOrder: [...SHEET_IDS],
     finished: [],
     sales: [],
     saleMode: true,
     lowThresholds: { ...DEFAULT_LOW_THRESHOLDS },
     barcodes: {},
     _t: 0,
+  };
+}
+
+export function generateCustomSheetId(name: string, existingIds: string[]): string {
+  const slug = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 20);
+  const prefix = slug ? `sheet_${slug}` : 'sheet';
+  const existing = new Set(existingIds);
+
+  for (let i = 0; i < 20; i += 1) {
+    const suffix = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const candidate = `${prefix}_${suffix}`.slice(0, 56);
+    if (!existing.has(candidate) && isValidSheetIdFormat(candidate)) {
+      return candidate;
+    }
+  }
+  return `sheet_${Date.now().toString(36)}_${existingIds.length + 1}`;
+}
+
+export interface AddSheetOptions {
+  name: string;
+  template?: SheetTemplateType;
+  copyFromSheetId?: SheetId;
+  lowThreshold?: number;
+}
+
+export function addCustomSheet(
+  data: InventoryData,
+  options: AddSheetOptions,
+  nowMs = Date.now(),
+): {
+  ok: boolean;
+  nextData: InventoryData;
+  newSheetId?: SheetId;
+  newSheet?: LensSheet;
+  error?: string;
+} {
+  const cleanName = options.name.trim().replace(/\s+/g, ' ').slice(0, 40);
+  if (!cleanName) {
+    return { ok: false, nextData: data, error: 'اكتب اسم الصفحة الجديدة' };
+  }
+
+  const orderedIds = getOrderedSheetIds(data);
+  if (orderedIds.length >= MAX_SHEETS) {
+    return { ok: false, nextData: data, error: `الحد الأقصى لعدد الصفحات هو ${MAX_SHEETS}` };
+  }
+
+  const duplicateName = orderedIds.some(
+    (id) => (data.sheets[id]?.name || '').trim().toLowerCase() === cleanName.toLowerCase(),
+  );
+  if (duplicateName) {
+    return { ok: false, nextData: data, error: 'يوجد صفحة بهذا الاسم بالفعل' };
+  }
+
+  const template: SheetTemplateType = options.template || 'standard';
+  let rows = ['plano', ...makeAxisRange(0.25, 6, 0.25)];
+  let cols = ['plano', ...makeAxisRange(0.25, 4, 0.25)];
+
+  if (template === 'minimal') {
+    rows = ['plano'];
+    cols = ['plano'];
+  } else if (template === 'copy' && options.copyFromSheetId && data.sheets[options.copyFromSheetId]) {
+    const source = data.sheets[options.copyFromSheetId];
+    rows = source.rows.length > 0 ? [...source.rows] : ['plano'];
+    cols = source.cols.length > 0 ? [...source.cols] : ['plano'];
+  }
+
+  const newSheetId = generateCustomSheetId(cleanName, Object.keys(data.sheets));
+  const newSheet: LensSheet = {
+    name: cleanName,
+    rows,
+    cols,
+    q: {},
+  };
+
+  const thresholdNum = Math.floor(Number(options.lowThreshold) || DEFAULT_SHEET_THRESHOLD);
+  const clampedThreshold = Math.max(1, Math.min(1000, thresholdNum));
+  const nextOrder = [...orderedIds, newSheetId];
+  const nextThresholds = sanitizeLowThresholds(
+    { ...data.lowThresholds, [newSheetId]: clampedThreshold },
+    nextOrder,
+  );
+
+  return {
+    ok: true,
+    newSheetId,
+    newSheet,
+    nextData: {
+      ...data,
+      _t: nowMs,
+      sheets: {
+        ...data.sheets,
+        [newSheetId]: newSheet,
+      },
+      sheetOrder: nextOrder,
+      lowThresholds: nextThresholds,
+    },
+  };
+}
+
+export function renameSheet(
+  data: InventoryData,
+  sheetId: SheetId,
+  rawName: string,
+  nowMs = Date.now(),
+): { ok: boolean; nextData: InventoryData; name?: string; error?: string } {
+  const sheet = data.sheets[sheetId];
+  if (!sheet) {
+    return { ok: false, nextData: data, error: 'الصفحة غير موجودة' };
+  }
+  const cleanName = rawName.trim().replace(/\s+/g, ' ').slice(0, 40);
+  if (!cleanName) {
+    return { ok: false, nextData: data, error: 'اكتب اسمًا صالحًا للصفحة' };
+  }
+  const duplicate = Object.entries(data.sheets).some(
+    ([id, s]) => id !== sheetId && s.name.trim().toLowerCase() === cleanName.toLowerCase(),
+  );
+  if (duplicate) {
+    return { ok: false, nextData: data, error: 'يوجد صفحة أخرى بهذا الاسم بالفعل' };
+  }
+
+  return {
+    ok: true,
+    name: cleanName,
+    nextData: {
+      ...data,
+      _t: nowMs,
+      sheets: {
+        ...data.sheets,
+        [sheetId]: {
+          ...sheet,
+          name: cleanName,
+        },
+      },
+    },
+  };
+}
+
+export function deleteCustomSheet(
+  data: InventoryData,
+  sheetId: SheetId,
+  nowMs = Date.now(),
+): {
+  ok: boolean;
+  nextData: InventoryData;
+  removedFinishedIds: string[];
+  removedBarcodeIds: string[];
+  error?: string;
+} {
+  if (isCoreSheetId(sheetId)) {
+    return {
+      ok: false,
+      nextData: data,
+      removedFinishedIds: [],
+      removedBarcodeIds: [],
+      error: 'لا يمكن حذف الصفحات الأساسية',
+    };
+  }
+  if (!data.sheets[sheetId]) {
+    return {
+      ok: false,
+      nextData: data,
+      removedFinishedIds: [],
+      removedBarcodeIds: [],
+      error: 'الصفحة غير موجودة',
+    };
+  }
+
+  const orderedIds = getOrderedSheetIds(data);
+  if (orderedIds.length <= 1) {
+    return {
+      ok: false,
+      nextData: data,
+      removedFinishedIds: [],
+      removedBarcodeIds: [],
+      error: 'لا يمكن حذف آخر صفحة في المخزن',
+    };
+  }
+
+  const nextSheets = { ...data.sheets };
+  delete nextSheets[sheetId];
+
+  const nextOrder = orderedIds.filter((id) => id !== sheetId);
+  const nextThresholdsRaw = { ...data.lowThresholds };
+  delete nextThresholdsRaw[sheetId];
+  const nextThresholds = sanitizeLowThresholds(nextThresholdsRaw, nextOrder);
+
+  const removedFinishedIds: string[] = [];
+  const nextFinished = data.finished.filter((f) => {
+    if (f.s === sheetId) {
+      removedFinishedIds.push(f.id || finishedDocId(f.s, f.r, f.c));
+      return false;
+    }
+    return true;
+  });
+
+  const removedBarcodeIds: string[] = [];
+  const nextBarcodes: Record<string, BarcodeMapping> = {};
+  for (const [code, mapping] of Object.entries(data.barcodes || {})) {
+    if (mapping.s === sheetId) {
+      removedBarcodeIds.push(mapping.id || barcodeDocId(mapping.code));
+    } else {
+      nextBarcodes[code] = mapping;
+    }
+  }
+
+  return {
+    ok: true,
+    removedFinishedIds,
+    removedBarcodeIds,
+    nextData: {
+      ...data,
+      _t: nowMs,
+      sheets: nextSheets,
+      sheetOrder: nextOrder,
+      lowThresholds: nextThresholds,
+      finished: nextFinished,
+      barcodes: nextBarcodes,
+    },
   };
 }
 
@@ -377,17 +663,19 @@ export function searchLenses(
   if (!rawSph && !rawCyl) return [];
 
   let targetSheet: SheetId | 'all' = sheetFilter;
-  if (/^-/.test(rawSph) && targetSheet === 'all') targetSheet = 'minus';
-  else if (/^\+/.test(rawSph) && targetSheet === 'all') targetSheet = 'plus';
+  if (/^-/.test(rawSph) && targetSheet === 'all' && data.sheets.minus) targetSheet = 'minus';
+  else if (/^\+/.test(rawSph) && targetSheet === 'all' && data.sheets.plus) targetSheet = 'plus';
 
   const clean = (v: string) => (v ? normalizePower(v.replace(/^[-+]/, '')) : '');
   const sphNorm = clean(rawSph);
   const cylNorm = clean(rawCyl);
 
+  const orderedIds = getOrderedSheetIds(data);
   const results: SearchResultItem[] = [];
-  for (const sId of SHEET_IDS) {
+  for (const sId of orderedIds) {
     if (targetSheet !== 'all' && targetSheet !== sId) continue;
     const sheet = data.sheets[sId];
+    if (!sheet) continue;
     for (const r of sheet.rows) {
       if (sphNorm && r !== sphNorm) continue;
       for (const c of sheet.cols) {
@@ -433,11 +721,45 @@ export function barcodeDocId(rawCode: string): string {
   return `bch_${hex.slice(0, 112)}_${suffix}`;
 }
 
+function findMatchingSheetId(
+  data: InventoryData,
+  hint: string,
+): SheetId | null {
+  const cleanHint = hint.trim().toLowerCase();
+  if (!cleanHint) return null;
+
+  const orderedIds = getOrderedSheetIds(data);
+  // 1. Exact ID or exact display name match
+  for (const id of orderedIds) {
+    const sheet = data.sheets[id];
+    if (id.toLowerCase() === cleanHint || sheet.name.trim().toLowerCase() === cleanHint) {
+      return id;
+    }
+  }
+  // 2. Custom sheet names mentioned inside QR text (longest name first to avoid partial collisions)
+  const sortedByNameLen = orderedIds
+    .map((id) => ({ id, name: data.sheets[id].name.trim().toLowerCase() }))
+    .filter((entry) => entry.name.length >= 2)
+    .sort((a, b) => b.name.length - a.name.length);
+  for (const entry of sortedByNameLen) {
+    if (cleanHint.includes(entry.name)) {
+      return entry.id;
+    }
+  }
+  return null;
+}
+
 function detectSheetFromBarcodeText(
   text: string,
   sphToken: string,
   cylToken: string,
+  data?: InventoryData,
 ): SheetId {
+  if (data) {
+    const matched = findMatchingSheetId(data, text);
+    if (matched) return matched;
+  }
+
   const lower = text.toLowerCase();
   if (/\bmix\b/.test(lower)) return 'mix';
   if (/\(\+\)|\+\s*b-?n|\bplus\b/.test(lower)) return 'plus';
@@ -451,6 +773,10 @@ function detectSheetFromBarcodeText(
   return 'minus';
 }
 
+export function buildLensQRPayload(sheetId: SheetId, sph: string, cyl: string): string {
+  return JSON.stringify({ s: sheetId, r: sph, c: cyl });
+}
+
 export function parseStructuredLensBarcode(
   rawCode: string,
   data: InventoryData,
@@ -458,33 +784,60 @@ export function parseStructuredLensBarcode(
   const code = normalizeBarcodeValue(rawCode);
   if (!code) return null;
 
-  // 1. JSON format e.g. {"s":"minus","r":"1.25","c":"0.50"}
+  // 1. JSON QR format e.g. {"s":"minus","r":"1.25","c":"0.50"} or {"sheet":"-b.n","sph":"-1.25","cyl":"0.50"}
   if (code.startsWith('{') && code.endsWith('}')) {
     try {
       const parsed = JSON.parse(code) as Record<string, unknown>;
-      const rawSheet = String(parsed.s ?? parsed.sheetId ?? '').toLowerCase() as SheetId;
+      const rawSheetVal = String(parsed.s ?? parsed.sheetId ?? parsed.sheet ?? parsed.type ?? '').trim();
       const rawSph = String(parsed.r ?? parsed.sph ?? '');
       const rawCyl = String(parsed.c ?? parsed.cyl ?? 'plano');
-      if (SHEET_IDS.includes(rawSheet) && rawSph) {
+      const resolvedSheetId =
+        findMatchingSheetId(data, rawSheetVal) ||
+        detectSheetFromBarcodeText(rawSheetVal, rawSph, rawCyl, data);
+      if (rawSph && resolvedSheetId && data.sheets[resolvedSheetId]) {
         const sph = normalizePower(rawSph.replace(/^[-+]/, ''));
         const cyl = normalizePower(rawCyl.replace(/^[-+]/, '')) || 'plano';
-        const sheet = data.sheets[rawSheet];
+        const sheet = data.sheets[resolvedSheetId];
         if (sheet && sheet.rows.includes(sph) && sheet.cols.includes(cyl)) {
-          return { sheetId: rawSheet, sph, cyl };
+          return { sheetId: resolvedSheetId, sph, cyl };
         }
       }
     } catch {
-      // Not valid JSON; continue trying optical formats
+      // Not valid JSON; continue trying other QR/barcode formats
     }
   }
 
-  // 2. Explicit SPH / CYL labels: e.g. "SPH -1.25 CYL 0.50" or "(-) B-N — SPH 1.25 / CYL 0.50"
+  // 2. URL or query-string QR format e.g. https://.../lens?s=minus&r=1.25&c=0.50
+  if (/[?&](s|sheet|sheetId|r|sph)=/i.test(code)) {
+    try {
+      const queryPart = code.includes('?') ? code.slice(code.indexOf('?') + 1) : code;
+      const params = new URLSearchParams(queryPart);
+      const rawSheetVal = (params.get('s') || params.get('sheetId') || params.get('sheet') || '').trim();
+      const rawSph = (params.get('r') || params.get('sph') || '').trim();
+      const rawCyl = (params.get('c') || params.get('cyl') || 'plano').trim();
+      if (rawSph) {
+        const resolvedSheetId =
+          findMatchingSheetId(data, rawSheetVal) ||
+          detectSheetFromBarcodeText(rawSheetVal, rawSph, rawCyl, data);
+        const sph = normalizePower(rawSph.replace(/^[-+]/, ''));
+        const cyl = normalizePower(rawCyl.replace(/^[-+]/, '')) || 'plano';
+        const sheet = data.sheets[resolvedSheetId];
+        if (sheet && sheet.rows.includes(sph) && sheet.cols.includes(cyl)) {
+          return { sheetId: resolvedSheetId, sph, cyl };
+        }
+      }
+    } catch {
+      // Fall through to text parsing
+    }
+  }
+
+  // 3. Explicit SPH / CYL labels: e.g. "SPH -1.25 CYL 0.50", "(-) B-N — SPH 1.25 / CYL 0.50", or "-b.n SPH 1.25 CYL 0.50"
   const sphMatch = code.match(/\bsph\s*[:=\-]?\s*([+-]?(?:plano|\d+(?:\.\d{1,2})?))/i);
   if (sphMatch) {
     const rawSphToken = sphMatch[1];
     const cylMatch = code.match(/\bcyl\s*[:=\-]?\s*([+-]?(?:plano|\d+(?:\.\d{1,2})?))/i);
     const rawCylToken = cylMatch ? cylMatch[1] : 'plano';
-    const sheetId = detectSheetFromBarcodeText(code, rawSphToken, rawCylToken);
+    const sheetId = detectSheetFromBarcodeText(code, rawSphToken, rawCylToken, data);
     const sph = normalizePower(rawSphToken.replace(/^[-+]/, ''));
     const cyl = normalizePower(rawCylToken.replace(/^[-+]/, '')) || 'plano';
     const sheet = data.sheets[sheetId];
@@ -493,16 +846,25 @@ export function parseStructuredLensBarcode(
     }
   }
 
-  // 3. Shorthand optical pair: must clearly contain decimal, plano, sign, or lens prefix
+  // 4. Shorthand optical pair: must clearly contain decimal, plano, or matched sheet prefix
   // (Never misinterpret plain numeric EAN-13/UPC barcodes like "6221034567890" as a power)
+  const matchedSheetPrefix = findMatchingSheetId(data, code);
   const looksLikePower =
     /\bplano\b/i.test(code) ||
     /\./.test(code) ||
     /\bmix\b/i.test(code) ||
-    /b-?n/i.test(code);
+    /b-?n/i.test(code) ||
+    Boolean(matchedSheetPrefix);
   if (!looksLikePower) return null;
 
-  const cleaned = code
+  let cleaned = code;
+  if (matchedSheetPrefix && data.sheets[matchedSheetPrefix]) {
+    const escapedName = data.sheets[matchedSheetPrefix].name
+      .trim()
+      .replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    cleaned = cleaned.replace(new RegExp(escapedName, 'gi'), ' ');
+  }
+  cleaned = cleaned
     .replace(/\(\s*[-+]\s*\)\s*b-?n/gi, ' ')
     .replace(/\bb-?n\b/gi, ' ')
     .replace(/\bmix\b/gi, ' ')
@@ -518,7 +880,7 @@ export function parseStructuredLensBarcode(
     return null;
   }
 
-  const sheetId = detectSheetFromBarcodeText(code, rawSphToken, rawCylToken);
+  const sheetId = matchedSheetPrefix || detectSheetFromBarcodeText(code, rawSphToken, rawCylToken, data);
   const sph = normalizePower(rawSphToken.replace(/^[-+]/, ''));
   const cyl = normalizePower(rawCylToken.replace(/^[-+]/, '')) || 'plano';
   const sheet = data.sheets[sheetId];
@@ -536,9 +898,10 @@ export function resolveBarcodeLookup(
   const code = normalizeBarcodeValue(rawCode);
   if (!code) return { kind: 'invalid', code: '' };
 
-  const thresholds = sanitizeLowThresholds(data.lowThresholds);
+  const orderedIds = getOrderedSheetIds(data);
+  const thresholds = sanitizeLowThresholds(data.lowThresholds, orderedIds);
   const mapped = data.barcodes[code];
-  if (mapped && SHEET_IDS.includes(mapped.s)) {
+  if (mapped && data.sheets[mapped.s]) {
     const sheet = data.sheets[mapped.s];
     const qty = sheet?.q[cellKey(mapped.r, mapped.c)] || 0;
     const isFinished = data.finished.some(
@@ -553,12 +916,12 @@ export function resolveBarcodeLookup(
       cyl: mapped.c,
       qty,
       isFinished,
-      lowThreshold: thresholds[mapped.s],
+      lowThreshold: thresholds[mapped.s] ?? DEFAULT_SHEET_THRESHOLD,
     };
   }
 
   const structured = parseStructuredLensBarcode(code, data);
-  if (structured) {
+  if (structured && data.sheets[structured.sheetId]) {
     const sheet = data.sheets[structured.sheetId];
     const qty = sheet?.q[cellKey(structured.sph, structured.cyl)] || 0;
     const isFinished = data.finished.some(
@@ -576,7 +939,7 @@ export function resolveBarcodeLookup(
       cyl: structured.cyl,
       qty,
       isFinished,
-      lowThreshold: thresholds[structured.sheetId],
+      lowThreshold: thresholds[structured.sheetId] ?? DEFAULT_SHEET_THRESHOLD,
     };
   }
 
@@ -759,12 +1122,14 @@ export function isOfflineOrNetworkError(error: unknown): boolean {
 }
 
 export function computeLowStockAlerts(data: InventoryData): LowStockAlertItem[] {
-  const thresholds = sanitizeLowThresholds(data.lowThresholds);
+  const orderedIds = getOrderedSheetIds(data);
+  const thresholds = sanitizeLowThresholds(data.lowThresholds, orderedIds);
   const alerts: LowStockAlertItem[] = [];
 
-  for (const sheetId of SHEET_IDS) {
+  for (const sheetId of orderedIds) {
     const sheet = data.sheets[sheetId];
-    const threshold = thresholds[sheetId];
+    if (!sheet) continue;
+    const threshold = thresholds[sheetId] ?? DEFAULT_SHEET_THRESHOLD;
     for (const [key, rawQty] of Object.entries(sheet.q)) {
       const qty = Math.floor(Number(rawQty) || 0);
       if (qty > 0 && qty <= threshold) {
@@ -786,7 +1151,7 @@ export function computeLowStockAlerts(data: InventoryData): LowStockAlertItem[] 
     if (a.qty !== b.qty) return a.qty - b.qty;
     const deficitDiff = (b.threshold - b.qty) - (a.threshold - a.qty);
     if (deficitDiff !== 0) return deficitDiff;
-    const sheetOrder = SHEET_IDS.indexOf(a.sheetId) - SHEET_IDS.indexOf(b.sheetId);
+    const sheetOrder = orderedIds.indexOf(a.sheetId) - orderedIds.indexOf(b.sheetId);
     if (sheetOrder !== 0) return sheetOrder;
     const sphDiff = powerOrder(a.sph) - powerOrder(b.sph);
     if (sphDiff !== 0) return sphDiff;
@@ -799,10 +1164,12 @@ export function computeLowStockAlerts(data: InventoryData): LowStockAlertItem[] 
 export function groupFinishedLensesBySheet(
   finished: FinishedLens[],
   sheets: Record<SheetId, LensSheet>,
+  sheetOrder?: SheetId[],
 ): FinishedPrintGroup[] {
+  const orderedIds = getOrderedSheetIds({ sheets, sheetOrder });
   const groups: FinishedPrintGroup[] = [];
 
-  for (const sheetId of SHEET_IDS) {
+  for (const sheetId of orderedIds) {
     const items = finished
       .filter((item) => item.s === sheetId)
       .slice()
@@ -825,15 +1192,17 @@ export function groupFinishedLensesBySheet(
 }
 
 export function computeDetailedInventoryReport(data: InventoryData): DetailedInventoryReport {
-  const thresholds = sanitizeLowThresholds(data.lowThresholds);
+  const orderedIds = getOrderedSheetIds(data);
+  const thresholds = sanitizeLowThresholds(data.lowThresholds, orderedIds);
   const groups: SheetInventoryReportGroup[] = [];
   let totalUnits = 0;
   let totalStockedPowers = 0;
   let totalLowCount = 0;
 
-  for (const sheetId of SHEET_IDS) {
+  for (const sheetId of orderedIds) {
     const sheet = data.sheets[sheetId];
-    const threshold = thresholds[sheetId];
+    if (!sheet) continue;
+    const threshold = thresholds[sheetId] ?? DEFAULT_SHEET_THRESHOLD;
     const items: StockedLensPrintItem[] = [];
     let sheetUnits = 0;
     let sheetLowCount = 0;
@@ -916,6 +1285,7 @@ export function computeLast30DaysSalesTrend(
       minus: 0,
       plus: 0,
       mix: 0,
+      bySheet: {},
     };
     dayMap.set(key, point);
     orderedKeys.push(key);
@@ -929,6 +1299,7 @@ export function computeLast30DaysSalesTrend(
     const bucket = dayMap.get(key);
     if (!bucket) continue;
     bucket.total += qty;
+    bucket.bySheet[sale.s] = (bucket.bySheet[sale.s] || 0) + qty;
     if (sale.s === 'minus') bucket.minus += qty;
     else if (sale.s === 'plus') bucket.plus += qty;
     else if (sale.s === 'mix') bucket.mix += qty;
@@ -967,9 +1338,11 @@ export function computeMonthlyStats(data: InventoryData, yearMonth: string): Mon
       return { sheetId: s as SheetId, sph: r, cyl: c, sold };
     });
 
+  const orderedIds = getOrderedSheetIds(data);
   const slowMoving: MonthlySlowItem[] = [];
-  for (const sId of SHEET_IDS) {
+  for (const sId of orderedIds) {
     const sheet = data.sheets[sId];
+    if (!sheet) continue;
     for (const [key, qty] of Object.entries(sheet.q)) {
       if (qty <= 0) continue;
       if (!agg.has(`${sId}|${key}`)) {
@@ -990,7 +1363,7 @@ export function computeMonthlyStats(data: InventoryData, yearMonth: string): Mon
 
 export function computeSheetSummary(
   sheet: LensSheet,
-  lowThreshold = DEFAULT_LOW_THRESHOLDS.minus,
+  lowThreshold = DEFAULT_SHEET_THRESHOLD,
 ): {
   totalUnits: number;
   stockedPowers: number;
@@ -1016,17 +1389,28 @@ export function parseLegacyOrCurrentBackup(rawJson: string): InventoryData {
   }
 
   const base = createInitialInventory();
-  const nextSheets = { ...base.sheets };
+  const nextSheets: Record<SheetId, LensSheet> = { ...base.sheets };
+  const defaultRows = ['plano', ...makeAxisRange(0.25, 6, 0.25)];
+  const defaultCols = ['plano', ...makeAxisRange(0.25, 4, 0.25)];
 
-  for (const sId of SHEET_IDS) {
-    const incomingSheet = parsed.sheets[sId];
+  for (const [sId, incomingSheet] of Object.entries(parsed.sheets)) {
+    if (!isValidSheetIdFormat(sId)) continue;
+    if (Object.keys(nextSheets).length >= MAX_SHEETS && !(sId in nextSheets)) continue;
     if (!incomingSheet || typeof incomingSheet !== 'object') continue;
+
+    const fallbackSheet = base.sheets[sId] ?? {
+      name: sId,
+      rows: [...defaultRows],
+      cols: [...defaultCols],
+      q: {},
+    };
+
     const rows = Array.isArray(incomingSheet.rows)
       ? incomingSheet.rows.map((r) => String(r).slice(0, 20)).slice(0, 100)
-      : base.sheets[sId].rows;
+      : fallbackSheet.rows;
     const cols = Array.isArray(incomingSheet.cols)
       ? incomingSheet.cols.map((c) => String(c).slice(0, 20)).slice(0, 100)
-      : base.sheets[sId].cols;
+      : fallbackSheet.cols;
 
     const cleanQ: Record<string, number> = {};
     if (incomingSheet.q && typeof incomingSheet.q === 'object') {
@@ -1042,16 +1426,23 @@ export function parseLegacyOrCurrentBackup(rawJson: string): InventoryData {
       name:
         typeof incomingSheet.name === 'string' && incomingSheet.name.trim()
           ? incomingSheet.name.trim().slice(0, 40)
-          : base.sheets[sId].name,
-      rows: rows.length > 0 ? rows : base.sheets[sId].rows,
-      cols: cols.length > 0 ? cols : base.sheets[sId].cols,
+          : fallbackSheet.name,
+      rows: rows.length > 0 ? rows : fallbackSheet.rows,
+      cols: cols.length > 0 ? cols : fallbackSheet.cols,
       q: cleanQ,
     };
   }
 
+  const sheetOrder = getOrderedSheetIds({
+    sheets: nextSheets,
+    sheetOrder: Array.isArray(parsed.sheetOrder) ? parsed.sheetOrder : undefined,
+  });
+
+  const validSheetSet = new Set(sheetOrder);
+
   const finished: FinishedLens[] = Array.isArray(parsed.finished)
     ? parsed.finished
-        .filter((f): f is FinishedLens => Boolean(f && SHEET_IDS.includes(f.s) && f.r && f.c))
+        .filter((f): f is FinishedLens => Boolean(f && validSheetSet.has(f.s) && f.r && f.c))
         .map((f) => ({
           id: finishedDocId(f.s, String(f.r), String(f.c)),
           s: f.s,
@@ -1063,7 +1454,7 @@ export function parseLegacyOrCurrentBackup(rawJson: string): InventoryData {
 
   const sales: SaleRecord[] = Array.isArray(parsed.sales)
     ? parsed.sales
-        .filter((x): x is SaleRecord => Boolean(x && SHEET_IDS.includes(x.s) && x.r && x.c && Number(x.n) > 0))
+        .filter((x): x is SaleRecord => Boolean(x && isValidSheetIdFormat(x.s) && x.r && x.c && Number(x.n) > 0))
         .map((x) => ({
           s: x.s,
           r: String(x.r).slice(0, 20),
@@ -1078,7 +1469,7 @@ export function parseLegacyOrCurrentBackup(rawJson: string): InventoryData {
     for (const [rawKey, entry] of Object.entries(parsed.barcodes)) {
       if (!entry || typeof entry !== 'object') continue;
       const code = normalizeBarcodeValue(String(entry.code || rawKey));
-      if (!code || !SHEET_IDS.includes(entry.s) || !entry.r || !entry.c) continue;
+      if (!code || !validSheetSet.has(entry.s) || !entry.r || !entry.c) continue;
       barcodes[code] = {
         id: barcodeDocId(code),
         code,
@@ -1092,16 +1483,18 @@ export function parseLegacyOrCurrentBackup(rawJson: string): InventoryData {
 
   return {
     sheets: nextSheets,
+    sheetOrder,
     finished,
     sales,
     saleMode: typeof parsed.saleMode === 'boolean' ? parsed.saleMode : true,
-    lowThresholds: sanitizeLowThresholds(parsed.lowThresholds),
+    lowThresholds: sanitizeLowThresholds(parsed.lowThresholds, sheetOrder),
     barcodes,
     _t: typeof parsed._t === 'number' ? parsed._t : Date.now(),
   };
 }
 
 export function serializeBackup(data: InventoryData): string {
+  const orderedIds = getOrderedSheetIds(data);
   const cleanBarcodes: Record<string, Omit<BarcodeMapping, 'id'>> = {};
   for (const [code, entry] of Object.entries(data.barcodes || {})) {
     if (!entry) continue;
@@ -1117,10 +1510,11 @@ export function serializeBackup(data: InventoryData): string {
   return JSON.stringify(
     {
       sheets: data.sheets,
+      sheetOrder: orderedIds,
       finished: data.finished.map(({ s, r, c, t }) => ({ s, r, c, t })),
       sales: data.sales.map(({ t, s, r, c, n }) => ({ t, s, r, c, n })),
       saleMode: data.saleMode,
-      lowThresholds: sanitizeLowThresholds(data.lowThresholds),
+      lowThresholds: sanitizeLowThresholds(data.lowThresholds, orderedIds),
       barcodes: cleanBarcodes,
       _t: data._t || Date.now(),
     },

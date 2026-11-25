@@ -27,6 +27,10 @@ import {
   barcodeDocId,
   createDefaultSheets,
   finishedDocId,
+  getOrderedSheetIds,
+  isCoreSheetId,
+  isValidSheetIdFormat,
+  MAX_SHEETS,
   sanitizeLowThresholds,
   SHEET_IDS,
   type QuantityChangeOutcome,
@@ -34,6 +38,28 @@ import {
 
 const MAX_MAP_ENTRIES = 2500;
 const BATCH_CHUNK_LIMIT = 400;
+const CLOUD_OP_TIMEOUT_MS = 7000;
+
+async function withCloudTimeout<T>(promise: Promise<T>, ms = CLOUD_OP_TIMEOUT_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('network-timeout')), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function throwCloudError(error: unknown, operationType: OperationType, path: string | null): never {
+  if (error instanceof Error && error.message === 'network-timeout') {
+    throw error;
+  }
+  handleFirestoreError(error, operationType, path);
+}
 
 function sanitizeQuantitiesMap(q: Record<string, number>): Record<string, number> {
   const clean: Record<string, number> = {};
@@ -60,19 +86,22 @@ function makeSafeId(prefix: string): string {
 export async function bootstrapInventoryToCloud(uid: string, localData: InventoryData): Promise<void> {
   const rootPath = `inventories/${uid}`;
   try {
+    const orderedIds = getOrderedSheetIds(localData).slice(0, MAX_SHEETS);
     const batch = writeBatch(db);
     const rootRef = doc(db, 'inventories', uid);
 
     batch.set(rootRef, {
       ownerId: uid,
       saleMode: Boolean(localData.saleMode),
-      lowThresholds: sanitizeLowThresholds(localData.lowThresholds),
+      lowThresholds: sanitizeLowThresholds(localData.lowThresholds, orderedIds),
+      sheetOrder: orderedIds,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
 
-    for (const sheetId of SHEET_IDS) {
+    for (const sheetId of orderedIds) {
       const sheet = localData.sheets[sheetId];
+      if (!sheet) continue;
       const sheetRef = doc(db, 'inventories', uid, 'sheets', sheetId);
       batch.set(sheetRef, {
         ownerId: uid,
@@ -86,9 +115,8 @@ export async function bootstrapInventoryToCloud(uid: string, localData: Inventor
       });
     }
 
-    await batch.commit();
+    await withCloudTimeout(batch.commit());
 
-    // Write finished, sales, and barcode mappings in safe chunks
     const extraOps: Array<
       | { type: 'finished'; item: FinishedLens }
       | { type: 'sale'; item: SaleRecord }
@@ -144,10 +172,10 @@ export async function bootstrapInventoryToCloud(uid: string, localData: Inventor
           });
         }
       }
-      await chunkBatch.commit();
+      await withCloudTimeout(chunkBatch.commit());
     }
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, rootPath);
+    throwCloudError(error, OperationType.WRITE, rootPath);
   }
 }
 
@@ -166,12 +194,12 @@ export async function subscribeToCloudInventory(
   const rootRef = doc(db, 'inventories', uid);
 
   try {
-    const existingRoot = await getDoc(rootRef);
+    const existingRoot = await withCloudTimeout(getDoc(rootRef));
     if (!existingRoot.exists()) {
       await bootstrapInventoryToCloud(uid, localDataSnapshot);
     }
   } catch (error) {
-    handleFirestoreError(error, OperationType.GET, rootPath);
+    throwCloudError(error, OperationType.GET, rootPath);
   }
 
   let gotRoot = false;
@@ -192,14 +220,29 @@ export async function subscribeToCloudInventory(
       if (!snap.exists()) return;
       const d = snap.data();
       gotRoot = true;
-      callbacks.onData((prev) => ({
-        ...prev,
-        saleMode: typeof d.saleMode === 'boolean' ? d.saleMode : prev.saleMode,
-        lowThresholds: d.lowThresholds
-          ? sanitizeLowThresholds(d.lowThresholds as Partial<Record<SheetId, unknown>>)
-          : prev.lowThresholds,
-        _t: Date.now(),
-      }));
+      callbacks.onData((prev) => {
+        const incomingOrder = Array.isArray(d.sheetOrder)
+          ? (d.sheetOrder as unknown[])
+              .map((id) => String(id))
+              .filter((id) => isValidSheetIdFormat(id))
+          : prev.sheetOrder;
+        const nextOrder = getOrderedSheetIds({
+          sheets: prev.sheets,
+          sheetOrder: incomingOrder,
+        });
+        return {
+          ...prev,
+          saleMode: typeof d.saleMode === 'boolean' ? d.saleMode : prev.saleMode,
+          sheetOrder: nextOrder,
+          lowThresholds: d.lowThresholds
+            ? sanitizeLowThresholds(
+                d.lowThresholds as Partial<Record<SheetId, unknown>>,
+                nextOrder,
+              )
+            : prev.lowThresholds,
+          _t: Date.now(),
+        };
+      });
       checkReady();
     },
     (error) => {
@@ -218,20 +261,44 @@ export async function subscribeToCloudInventory(
       gotSheets = true;
       const defaults = createDefaultSheets();
       callbacks.onData((prev) => {
-        const nextSheets = { ...prev.sheets };
+        const nextSheets: Record<SheetId, LensSheet> = {};
+        for (const coreId of SHEET_IDS) {
+          nextSheets[coreId] = prev.sheets[coreId] || defaults[coreId];
+        }
+
         for (const docSnap of snap.docs) {
           const d = docSnap.data();
-          const sId = docSnap.id as SheetId;
-          if (!SHEET_IDS.includes(sId)) continue;
+          const sId = docSnap.id;
+          if (!isValidSheetIdFormat(sId)) continue;
           const fallback = defaults[sId];
           nextSheets[sId] = {
-            name: typeof d.name === 'string' && d.name ? d.name : fallback.name,
-            rows: Array.isArray(d.rows) && d.rows.length ? (d.rows as string[]) : fallback.rows,
-            cols: Array.isArray(d.cols) && d.cols.length ? (d.cols as string[]) : fallback.cols,
-            q: d.quantities && typeof d.quantities === 'object' ? (d.quantities as Record<string, number>) : {},
+            name: typeof d.name === 'string' && d.name ? d.name : fallback?.name || sId,
+            rows:
+              Array.isArray(d.rows) && d.rows.length
+                ? (d.rows as string[])
+                : fallback?.rows || ['plano'],
+            cols:
+              Array.isArray(d.cols) && d.cols.length
+                ? (d.cols as string[])
+                : fallback?.cols || ['plano'],
+            q:
+              d.quantities && typeof d.quantities === 'object'
+                ? (d.quantities as Record<string, number>)
+                : {},
           };
         }
-        return { ...prev, sheets: nextSheets, _t: Date.now() };
+
+        const nextOrder = getOrderedSheetIds({
+          sheets: nextSheets,
+          sheetOrder: prev.sheetOrder,
+        });
+        return {
+          ...prev,
+          sheets: nextSheets,
+          sheetOrder: nextOrder,
+          lowThresholds: sanitizeLowThresholds(prev.lowThresholds, nextOrder),
+          _t: Date.now(),
+        };
       });
       checkReady();
     },
@@ -254,13 +321,13 @@ export async function subscribeToCloudInventory(
           const d = docSnap.data();
           return {
             id: docSnap.id,
-            s: d.sheetId as SheetId,
+            s: String(d.sheetId) as SheetId,
             r: String(d.sph),
             c: String(d.cyl),
             t: Number(d.recordedAtMs) || Date.now(),
           };
         })
-        .filter((f) => SHEET_IDS.includes(f.s))
+        .filter((f) => isValidSheetIdFormat(f.s))
         .sort((a, b) => b.t - a.t);
 
       callbacks.onData((prev) => ({
@@ -289,14 +356,14 @@ export async function subscribeToCloudInventory(
           const d = docSnap.data();
           return {
             id: docSnap.id,
-            s: d.sheetId as SheetId,
+            s: String(d.sheetId) as SheetId,
             r: String(d.sph),
             c: String(d.cyl),
             n: Math.max(1, Number(d.qty) || 1),
             t: Number(d.recordedAtMs) || Date.now(),
           };
         })
-        .filter((s) => SHEET_IDS.includes(s.s))
+        .filter((s) => isValidSheetIdFormat(s.s))
         .sort((a, b) => b.t - a.t);
 
       callbacks.onData((prev) => ({
@@ -323,9 +390,9 @@ export async function subscribeToCloudInventory(
       const nextBarcodes: Record<string, BarcodeMapping> = {};
       for (const docSnap of snap.docs) {
         const d = docSnap.data();
-        const sId = d.sheetId as SheetId;
+        const sId = String(d.sheetId) as SheetId;
         const code = String(d.code || '').trim();
-        if (!code || !SHEET_IDS.includes(sId)) continue;
+        if (!code || !isValidSheetIdFormat(sId)) continue;
         nextBarcodes[code] = {
           id: docSnap.id,
           code,
@@ -359,6 +426,93 @@ export async function subscribeToCloudInventory(
     unsubSales();
     unsubBarcodes();
   };
+}
+
+export async function syncCreateCustomSheet(
+  uid: string,
+  sheetId: SheetId,
+  sheet: LensSheet,
+  sheetOrder: SheetId[],
+  lowThresholds: LowThresholds,
+): Promise<void> {
+  const path = `inventories/${uid}/sheets/${sheetId}`;
+  try {
+    const cleanOrder = sheetOrder.filter((id) => isValidSheetIdFormat(id)).slice(0, MAX_SHEETS);
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'inventories', uid), {
+      sheetOrder: cleanOrder,
+      lowThresholds: sanitizeLowThresholds(lowThresholds, cleanOrder),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'inventories', uid, 'sheets', sheetId), {
+      ownerId: uid,
+      sheetId,
+      name: sheet.name.slice(0, 40) || sheetId,
+      rows: sheet.rows.slice(0, 100),
+      cols: sheet.cols.slice(0, 100),
+      quantities: sanitizeQuantitiesMap(sheet.q),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await withCloudTimeout(batch.commit());
+  } catch (error) {
+    throwCloudError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function syncRenameSheet(
+  uid: string,
+  sheetId: SheetId,
+  name: string,
+): Promise<void> {
+  const path = `inventories/${uid}/sheets/${sheetId}`;
+  try {
+    await withCloudTimeout(
+      updateDoc(doc(db, 'inventories', uid, 'sheets', sheetId), {
+        name: name.trim().slice(0, 40) || sheetId,
+        updatedAt: serverTimestamp(),
+      }),
+    );
+  } catch (error) {
+    throwCloudError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function syncDeleteCustomSheet(
+  uid: string,
+  sheetId: SheetId,
+  sheetOrder: SheetId[],
+  lowThresholds: LowThresholds,
+  removedFinishedIds: string[],
+  removedBarcodeIds: string[],
+): Promise<void> {
+  const path = `inventories/${uid}/sheets/${sheetId}`;
+  try {
+    const cleanOrder = sheetOrder.filter((id) => isValidSheetIdFormat(id)).slice(0, MAX_SHEETS);
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'inventories', uid), {
+      sheetOrder: cleanOrder,
+      lowThresholds: sanitizeLowThresholds(lowThresholds, cleanOrder),
+      updatedAt: serverTimestamp(),
+    });
+    batch.delete(doc(db, 'inventories', uid, 'sheets', sheetId));
+    await withCloudTimeout(batch.commit());
+
+    const extraDeletes: Array<{ col: 'finished' | 'barcodes'; id: string }> = [
+      ...removedFinishedIds.map((id) => ({ col: 'finished' as const, id })),
+      ...removedBarcodeIds.map((id) => ({ col: 'barcodes' as const, id })),
+    ];
+    for (let i = 0; i < extraDeletes.length; i += BATCH_CHUNK_LIMIT) {
+      const chunk = extraDeletes.slice(i, i + BATCH_CHUNK_LIMIT);
+      const delBatch = writeBatch(db);
+      for (const entry of chunk) {
+        delBatch.delete(doc(db, 'inventories', uid, entry.col, entry.id));
+      }
+      await withCloudTimeout(delBatch.commit());
+    }
+  } catch (error) {
+    throwCloudError(error, OperationType.DELETE, path);
+  }
 }
 
 export async function syncQuantityMutation(
@@ -405,9 +559,9 @@ export async function syncQuantityMutation(
       batch.delete(doc(db, 'inventories', uid, 'finished', outcome.finishedRemovedId));
     }
 
-    await batch.commit();
+    await withCloudTimeout(batch.commit());
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    throwCloudError(error, OperationType.WRITE, path);
   }
 }
 
@@ -417,18 +571,22 @@ export async function pushLocalInventoryToCloud(
 ): Promise<void> {
   const rootPath = `inventories/${uid}`;
   try {
-    const existingRoot = await getDoc(doc(db, 'inventories', uid));
+    const existingRoot = await withCloudTimeout(getDoc(doc(db, 'inventories', uid)));
     if (!existingRoot.exists()) {
       await bootstrapInventoryToCloud(uid, localData);
       return;
     }
 
-    const [finishedSnap, salesSnap, barcodesSnap] = await Promise.all([
-      getDocs(query(collection(db, 'inventories', uid, 'finished'), where('ownerId', '==', uid))),
-      getDocs(query(collection(db, 'inventories', uid, 'sales'), where('ownerId', '==', uid))),
-      getDocs(query(collection(db, 'inventories', uid, 'barcodes'), where('ownerId', '==', uid))),
-    ]);
+    const [sheetsSnap, finishedSnap, salesSnap, barcodesSnap] = await withCloudTimeout(
+      Promise.all([
+        getDocs(query(collection(db, 'inventories', uid, 'sheets'), where('ownerId', '==', uid))),
+        getDocs(query(collection(db, 'inventories', uid, 'finished'), where('ownerId', '==', uid))),
+        getDocs(query(collection(db, 'inventories', uid, 'sales'), where('ownerId', '==', uid))),
+        getDocs(query(collection(db, 'inventories', uid, 'barcodes'), where('ownerId', '==', uid))),
+      ]),
+    );
 
+    const existingSheetIds = sheetsSnap.docs.map((d) => d.id);
     const existingFinishedIds = finishedSnap.docs.map((d) => d.id);
     const existingSaleIds = salesSnap.docs.map((d) => d.id);
     const existingBarcodeIds = barcodesSnap.docs.map((d) => d.id);
@@ -439,9 +597,10 @@ export async function pushLocalInventoryToCloud(
       existingFinishedIds,
       existingSaleIds,
       existingBarcodeIds,
+      existingSheetIds,
     );
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, rootPath);
+    throwCloudError(error, OperationType.WRITE, rootPath);
   }
 }
 
@@ -465,9 +624,9 @@ export async function syncAxisMutation(
       batch.delete(doc(db, 'inventories', uid, 'finished', fId));
     }
 
-    await batch.commit();
+    await withCloudTimeout(batch.commit());
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    throwCloudError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -485,42 +644,50 @@ export async function syncRestockFinished(
       updatedAt: serverTimestamp(),
     });
     batch.delete(doc(db, 'inventories', uid, 'finished', finishedId));
-    await batch.commit();
+    await withCloudTimeout(batch.commit());
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    throwCloudError(error, OperationType.WRITE, path);
   }
 }
 
 export async function syncDropFinished(uid: string, finishedId: string): Promise<void> {
   const path = `inventories/${uid}/finished/${finishedId}`;
   try {
-    await deleteDoc(doc(db, 'inventories', uid, 'finished', finishedId));
+    await withCloudTimeout(deleteDoc(doc(db, 'inventories', uid, 'finished', finishedId)));
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    throwCloudError(error, OperationType.DELETE, path);
   }
 }
 
 export async function syncSaleMode(uid: string, saleMode: boolean): Promise<void> {
   const path = `inventories/${uid}`;
   try {
-    await updateDoc(doc(db, 'inventories', uid), {
-      saleMode,
-      updatedAt: serverTimestamp(),
-    });
+    await withCloudTimeout(
+      updateDoc(doc(db, 'inventories', uid), {
+        saleMode,
+        updatedAt: serverTimestamp(),
+      }),
+    );
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    throwCloudError(error, OperationType.UPDATE, path);
   }
 }
 
-export async function syncLowThresholds(uid: string, lowThresholds: LowThresholds): Promise<void> {
+export async function syncLowThresholds(
+  uid: string,
+  lowThresholds: LowThresholds,
+  sheetIds: SheetId[],
+): Promise<void> {
   const path = `inventories/${uid}`;
   try {
-    await updateDoc(doc(db, 'inventories', uid), {
-      lowThresholds: sanitizeLowThresholds(lowThresholds),
-      updatedAt: serverTimestamp(),
-    });
+    await withCloudTimeout(
+      updateDoc(doc(db, 'inventories', uid), {
+        lowThresholds: sanitizeLowThresholds(lowThresholds, sheetIds),
+        updatedAt: serverTimestamp(),
+      }),
+    );
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    throwCloudError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -533,10 +700,10 @@ export async function syncClearSales(uid: string, saleIds: string[]): Promise<vo
       for (const id of chunk) {
         batch.delete(doc(db, 'inventories', uid, 'sales', id));
       }
-      await batch.commit();
+      await withCloudTimeout(batch.commit());
     }
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    throwCloudError(error, OperationType.DELETE, path);
   }
 }
 
@@ -548,29 +715,33 @@ export async function syncBarcodeMapping(
   const path = `inventories/${uid}/barcodes/${bId}`;
   const ref = doc(db, 'inventories', uid, 'barcodes', bId);
   try {
-    const existing = await getDoc(ref);
+    const existing = await withCloudTimeout(getDoc(ref));
     if (existing.exists()) {
-      await updateDoc(ref, {
-        sheetId: mapping.s,
-        sph: mapping.r.slice(0, 20),
-        cyl: mapping.c.slice(0, 20),
-        recordedAtMs: Number(mapping.t) || Date.now(),
-        updatedAt: serverTimestamp(),
-      });
+      await withCloudTimeout(
+        updateDoc(ref, {
+          sheetId: mapping.s,
+          sph: mapping.r.slice(0, 20),
+          cyl: mapping.c.slice(0, 20),
+          recordedAtMs: Number(mapping.t) || Date.now(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
     } else {
-      await setDoc(ref, {
-        ownerId: uid,
-        code: mapping.code.slice(0, 128),
-        sheetId: mapping.s,
-        sph: mapping.r.slice(0, 20),
-        cyl: mapping.c.slice(0, 20),
-        recordedAtMs: Number(mapping.t) || Date.now(),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await withCloudTimeout(
+        setDoc(ref, {
+          ownerId: uid,
+          code: mapping.code.slice(0, 128),
+          sheetId: mapping.s,
+          sph: mapping.r.slice(0, 20),
+          cyl: mapping.c.slice(0, 20),
+          recordedAtMs: Number(mapping.t) || Date.now(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
     }
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    throwCloudError(error, OperationType.WRITE, path);
   }
 }
 
@@ -580,9 +751,9 @@ export async function syncRemoveBarcodeMapping(
 ): Promise<void> {
   const path = `inventories/${uid}/barcodes/${barcodeId}`;
   try {
-    await deleteDoc(doc(db, 'inventories', uid, 'barcodes', barcodeId));
+    await withCloudTimeout(deleteDoc(doc(db, 'inventories', uid, 'barcodes', barcodeId)));
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    throwCloudError(error, OperationType.DELETE, path);
   }
 }
 
@@ -592,35 +763,64 @@ export async function syncReplaceAllToCloud(
   existingFinishedIds: string[],
   existingSaleIds: string[],
   existingBarcodeIds: string[] = [],
+  existingSheetIds: string[] = [],
 ): Promise<void> {
   const path = `inventories/${uid}`;
   try {
-    const existingRoot = await getDoc(doc(db, 'inventories', uid));
+    const existingRoot = await withCloudTimeout(getDoc(doc(db, 'inventories', uid)));
     if (!existingRoot.exists()) {
       await bootstrapInventoryToCloud(uid, nextData);
       return;
     }
 
+    const orderedIds = getOrderedSheetIds(nextData).slice(0, MAX_SHEETS);
+    const existingSheetSet = new Set(
+      existingSheetIds.length > 0 ? existingSheetIds : SHEET_IDS,
+    );
+
     const batch = writeBatch(db);
     batch.update(doc(db, 'inventories', uid), {
       saleMode: Boolean(nextData.saleMode),
-      lowThresholds: sanitizeLowThresholds(nextData.lowThresholds),
+      lowThresholds: sanitizeLowThresholds(nextData.lowThresholds, orderedIds),
+      sheetOrder: orderedIds,
       updatedAt: serverTimestamp(),
     });
 
-    for (const sId of SHEET_IDS) {
+    for (const sId of orderedIds) {
       const sheet = nextData.sheets[sId];
-      batch.update(doc(db, 'inventories', uid, 'sheets', sId), {
-        name: sheet.name.slice(0, 40) || sId,
-        rows: sheet.rows.slice(0, 100),
-        cols: sheet.cols.slice(0, 100),
-        quantities: sanitizeQuantitiesMap(sheet.q),
-        updatedAt: serverTimestamp(),
-      });
+      if (!sheet) continue;
+      const sheetRef = doc(db, 'inventories', uid, 'sheets', sId);
+      if (existingSheetSet.has(sId)) {
+        batch.update(sheetRef, {
+          name: sheet.name.slice(0, 40) || sId,
+          rows: sheet.rows.slice(0, 100),
+          cols: sheet.cols.slice(0, 100),
+          quantities: sanitizeQuantitiesMap(sheet.q),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(sheetRef, {
+          ownerId: uid,
+          sheetId: sId,
+          name: sheet.name.slice(0, 40) || sId,
+          rows: sheet.rows.slice(0, 100),
+          cols: sheet.cols.slice(0, 100),
+          quantities: sanitizeQuantitiesMap(sheet.q),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
     }
-    await batch.commit();
 
-    // Delete old finished, sales & barcodes, then write imported ones
+    const nextSheetSet = new Set(orderedIds);
+    for (const oldId of existingSheetSet) {
+      if (!nextSheetSet.has(oldId) && !isCoreSheetId(oldId) && isValidSheetIdFormat(oldId)) {
+        batch.delete(doc(db, 'inventories', uid, 'sheets', oldId));
+      }
+    }
+
+    await withCloudTimeout(batch.commit());
+
     const deleteTargets: Array<{ col: 'finished' | 'sales' | 'barcodes'; id: string }> = [
       ...existingFinishedIds.map((id) => ({ col: 'finished' as const, id })),
       ...existingSaleIds.map((id) => ({ col: 'sales' as const, id })),
@@ -632,7 +832,7 @@ export async function syncReplaceAllToCloud(
       for (const t of chunk) {
         delBatch.delete(doc(db, 'inventories', uid, t.col, t.id));
       }
-      await delBatch.commit();
+      await withCloudTimeout(delBatch.commit());
     }
 
     const createTargets: Array<
@@ -688,9 +888,9 @@ export async function syncReplaceAllToCloud(
           });
         }
       }
-      await writeBatchOps.commit();
+      await withCloudTimeout(writeBatchOps.commit());
     }
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    throwCloudError(error, OperationType.WRITE, path);
   }
 }

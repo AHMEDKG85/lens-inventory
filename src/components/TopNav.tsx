@@ -1,11 +1,25 @@
-import { AlertTriangle, Cloud, CloudOff, Moon, Search, BarChart3, PackageX, Sun, Glasses, WifiOff } from 'lucide-react';
+import {
+  AlertTriangle,
+  BarChart3,
+  Cloud,
+  CloudOff,
+  Glasses,
+  Moon,
+  PackageX,
+  Plus,
+  Search,
+  Sun,
+  WifiOff,
+} from 'lucide-react';
 import type { User } from 'firebase/auth';
-import type { SyncStatus, TabId } from '../types/inventory';
+import type { SheetId, SyncStatus, TabId } from '../types/inventory';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface TopNavProps {
   activeTab: TabId;
   onSelectTab: (tab: TabId) => void;
+  sheetTabs: Array<{ id: SheetId; name: string }>;
+  onOpenAddSheet: () => void;
   finishedCount: number;
   lowAlertCount: number;
   theme: 'light' | 'dark';
@@ -19,6 +33,8 @@ interface TopNavProps {
 export function TopNav({
   activeTab,
   onSelectTab,
+  sheetTabs,
+  onOpenAddSheet,
   finishedCount,
   lowAlertCount,
   theme,
@@ -28,10 +44,7 @@ export function TopNav({
   isOnline,
   pendingChangesCount,
 }: TopNavProps) {
-  const navItems: Array<{ id: TabId; label: string; icon?: typeof Search; count?: number }> = [
-    { id: 'minus', label: '(-) B-N' },
-    { id: 'plus', label: '(+) B-N' },
-    { id: 'mix', label: 'Mix' },
+  const staticItems: Array<{ id: TabId; label: string; icon?: typeof Search; count?: number }> = [
     { id: 'fin', label: 'الخلصانة', icon: PackageX, count: finishedCount },
     { id: 'search', label: 'بحث', icon: Search },
     { id: 'stats', label: 'الإحصائيات', icon: BarChart3 },
@@ -51,7 +64,7 @@ export function TopNav({
 
   return (
     <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 print:hidden">
-      <div className="max-w-[1440px] mx-auto px-3 sm:px-6 h-13 flex items-center justify-between gap-4 sm:gap-8">
+      <div className="max-w-[1440px] mx-auto px-3 sm:px-6 h-13 flex items-center justify-between gap-3 sm:gap-6">
         {/* Zone 1: Single-line Brand Title */}
         <div className="flex items-center gap-2 shrink-0">
           <Glasses className="w-5 h-5 text-blue-600 dark:text-blue-400 shrink-0" aria-hidden="true" />
@@ -63,9 +76,42 @@ export function TopNav({
         {/* Zone 2: Desktop Navigation Tabs */}
         <nav
           aria-label="الأقسام الرئيسية"
-          className="hidden lg:flex items-center gap-1 overflow-x-auto"
+          className="hidden lg:flex items-center gap-1 overflow-x-auto min-w-0"
         >
-          {navItems.map((item) => {
+          {sheetTabs.map((sheet) => {
+            const isActive = activeTab === sheet.id;
+            return (
+              <button
+                key={sheet.id}
+                type="button"
+                dir="auto"
+                onClick={() => onSelectTab(sheet.id)}
+                aria-current={isActive ? 'page' : undefined}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
+                  isActive
+                    ? 'bg-blue-600 text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <span>{sheet.name}</span>
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            onClick={onOpenAddSheet}
+            aria-label="إضافة صفحة عدسات جديدة"
+            title="إضافة صفحة جديدة"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-300 border border-dashed border-blue-300 dark:border-blue-800 hover:bg-blue-50 dark:hover:bg-blue-950/50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>إضافة صفحة</span>
+          </button>
+
+          <span className="h-4 w-px bg-slate-200 dark:bg-slate-700 mx-1 shrink-0" aria-hidden="true" />
+
+          {staticItems.map((item) => {
             const isActive = activeTab === item.id;
             const Icon = item.icon;
             return (
@@ -157,7 +203,37 @@ export function TopNav({
         aria-label="التنقل على الهاتف"
         className="lg:hidden border-t border-slate-100 dark:border-slate-800 px-3 py-1.5 flex items-center gap-1 overflow-x-auto"
       >
-        {navItems.map((item) => {
+        {sheetTabs.map((sheet) => {
+          const isActive = activeTab === sheet.id;
+          return (
+            <button
+              key={sheet.id}
+              type="button"
+              dir="auto"
+              onClick={() => onSelectTab(sheet.id)}
+              aria-current={isActive ? 'page' : undefined}
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 transition-colors ${
+                isActive
+                  ? 'bg-blue-600 text-white'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <span>{sheet.name}</span>
+            </button>
+          );
+        })}
+
+        <button
+          type="button"
+          onClick={onOpenAddSheet}
+          aria-label="إضافة صفحة جديدة"
+          className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-300 border border-dashed border-blue-300 dark:border-blue-800 rounded-md whitespace-nowrap shrink-0"
+        >
+          <Plus className="w-3 h-3 shrink-0" aria-hidden="true" />
+          <span>صفحة</span>
+        </button>
+
+        {staticItems.map((item) => {
           const isActive = activeTab === item.id;
           return (
             <button

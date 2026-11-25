@@ -33,7 +33,18 @@ service cloud.firestore {
     }
 
     function isValidSheetId(sheetId) {
-      return sheetId in ['minus', 'plus', 'mix'];
+      return isValidId(sheetId)
+        && sheetId.size() <= 64
+        && !(sheetId in ['fin', 'search', 'stats', 'cloud']);
+    }
+
+    function isValidSheetOrder(arr) {
+      return arr is list
+        && arr.size() >= 1
+        && arr.size() <= 30
+        && arr[0] is string
+        && arr[0].size() >= 1
+        && arr[0].size() <= 64;
     }
 
     function isValidAxisList(arr) {
@@ -55,22 +66,23 @@ service cloud.firestore {
 
     function isValidLowThresholds(t) {
       return t is map
-        && t.keys().hasAll(['minus', 'plus', 'mix'])
-        && t.keys().hasOnly(['minus', 'plus', 'mix'])
-        && t.minus is int && t.minus >= 1 && t.minus <= 1000
-        && t.plus is int && t.plus >= 1 && t.plus <= 1000
-        && t.mix is int && t.mix >= 1 && t.mix <= 1000;
+        && t.size() >= 1
+        && t.size() <= 30
+        && (!('minus' in t) || (t.minus is int && t.minus >= 1 && t.minus <= 1000))
+        && (!('plus' in t) || (t.plus is int && t.plus >= 1 && t.plus <= 1000))
+        && (!('mix' in t) || (t.mix is int && t.mix >= 1 && t.mix <= 1000));
     }
 
     // Entity Validation Blueprints
     function isValidInventory(data, inventoryId) {
       return data.keys().hasAll(['ownerId', 'saleMode', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'saleMode', 'lowThresholds', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'saleMode', 'lowThresholds', 'sheetOrder', 'createdAt', 'updatedAt'])
         && isValidId(data.ownerId)
         && data.ownerId == inventoryId
         && data.ownerId == request.auth.uid
         && data.saleMode is bool
         && (!('lowThresholds' in data) || isValidLowThresholds(data.lowThresholds))
+        && (!('sheetOrder' in data) || isValidSheetOrder(data.sheetOrder))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -159,11 +171,7 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['saleMode', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['lowThresholds', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['saleMode', 'lowThresholds', 'updatedAt'])
-        );
+        && incoming().diff(existing()).affectedKeys().hasOnly(['saleMode', 'lowThresholds', 'sheetOrder', 'updatedAt']);
       allow delete: if false;
 
       match /sheets/{sheetId} {
@@ -192,7 +200,12 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'rows', 'cols', 'quantities', 'updatedAt'])
           );
-        allow delete: if false;
+        allow delete: if isValidId(inventoryId)
+          && isValidSheetId(sheetId)
+          && !(sheetId in ['minus', 'plus', 'mix'])
+          && isOwner(inventoryId)
+          && existing().ownerId == request.auth.uid
+          && parentInventoryOwnerNow(inventoryId);
       }
 
       match /finished/{itemId} {

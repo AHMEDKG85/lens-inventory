@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Minus, Plus } from 'lucide-react';
+import { Minus, Pencil, Plus, Trash2 } from 'lucide-react';
 import type { AxisMode, AxisType, CellHighlight, LensSheet, SheetId } from '../types/inventory';
 import { cellKey, computeSheetSummary } from '../utils/inventoryLogic';
 
@@ -94,6 +94,7 @@ function MatrixCellInput({
 interface SheetMatrixViewProps {
   sheetId: SheetId;
   sheet: LensSheet;
+  isCoreSheet: boolean;
   saleMode: boolean;
   lowThreshold: number;
   highlight: CellHighlight | null;
@@ -101,11 +102,14 @@ interface SheetMatrixViewProps {
   onQuantityChange: (sheetId: SheetId, sph: string, cyl: string, val: string) => void;
   onAddAxis: (sheetId: SheetId, axisType: AxisType, val: string) => { ok: boolean; error?: string };
   onRemoveAxis: (sheetId: SheetId, axisType: AxisType, val: string) => { ok: boolean; error?: string };
+  onRenameSheet: (sheetId: SheetId, newName: string) => { ok: boolean; error?: string };
+  onDeleteSheet: (sheetId: SheetId) => { ok: boolean; error?: string };
 }
 
 export function SheetMatrixView({
   sheetId,
   sheet,
+  isCoreSheet,
   saleMode,
   lowThreshold,
   highlight,
@@ -113,6 +117,8 @@ export function SheetMatrixView({
   onQuantityChange,
   onAddAxis,
   onRemoveAxis,
+  onRenameSheet,
+  onDeleteSheet,
 }: SheetMatrixViewProps) {
   const [axisEditor, setAxisEditor] = useState<{
     type: AxisType;
@@ -120,15 +126,31 @@ export function SheetMatrixView({
     value: string;
     error: string;
   } | null>(null);
+  const [renameEditor, setRenameEditor] = useState<{ value: string; error: string } | null>(null);
+  const [confirmDeleteSheet, setConfirmDeleteSheet] = useState(false);
+
   const axisInputRef = useRef<HTMLInputElement>(null);
+  const renameInputRef = useRef<HTMLInputElement>(null);
 
   const summary = computeSheetSummary(sheet, lowThreshold);
+
+  useEffect(() => {
+    setAxisEditor(null);
+    setRenameEditor(null);
+    setConfirmDeleteSheet(false);
+  }, [sheetId]);
 
   useEffect(() => {
     if (axisEditor) {
       axisInputRef.current?.focus();
     }
   }, [axisEditor?.type, axisEditor?.mode]);
+
+  useEffect(() => {
+    if (renameEditor) {
+      renameInputRef.current?.focus();
+    }
+  }, [Boolean(renameEditor)]);
 
   const openEditor = (type: AxisType, mode: AxisMode) => {
     setAxisEditor({ type, mode, value: '', error: '' });
@@ -148,14 +170,55 @@ export function SheetMatrixView({
     setAxisEditor(null);
   };
 
+  const submitRename = () => {
+    if (!renameEditor) return;
+    const result = onRenameSheet(sheetId, renameEditor.value);
+    if (!result.ok) {
+      setRenameEditor({ ...renameEditor, error: result.error || 'اسم غير صالح' });
+      return;
+    }
+    setRenameEditor(null);
+  };
+
   return (
     <section className="space-y-3">
       {/* Header & Unboxed Summary Metadata */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-800">
-        <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
-          <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100" dir="ltr">
-            {sheet.name}
-          </h1>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+          <div className="flex items-center gap-2">
+            <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100" dir="auto">
+              {sheet.name}
+            </h1>
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmDeleteSheet(false);
+                setRenameEditor({ value: sheet.name, error: '' });
+              }}
+              aria-label="تعديل اسم الصفحة"
+              title="تعديل اسم الصفحة"
+              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors"
+            >
+              <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">تعديل الاسم</span>
+            </button>
+            {!isCoreSheet && (
+              <button
+                type="button"
+                onClick={() => {
+                  setRenameEditor(null);
+                  setConfirmDeleteSheet(true);
+                }}
+                aria-label="حذف الصفحة"
+                title="حذف الصفحة"
+                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50 rounded-md transition-colors"
+              >
+                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">حذف الصفحة</span>
+              </button>
+            )}
+          </div>
+
           <div className="flex items-center gap-2 text-xs sm:text-sm text-slate-500 dark:text-slate-400">
             <span>
               إجمالي القطع:{' '}
@@ -192,6 +255,80 @@ export function SheetMatrixView({
           </span>
         </div>
       </div>
+
+      {/* Inline Sheet Rename Editor */}
+      {renameEditor && (
+        <div className="flex flex-wrap items-center gap-2 p-3 bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-900 rounded-xl">
+          <label htmlFor="sheet-rename-input" className="text-sm font-medium text-slate-800 dark:text-slate-200">
+            الاسم الجديد للصفحة:
+          </label>
+          <input
+            ref={renameInputRef}
+            id="sheet-rename-input"
+            type="text"
+            dir="auto"
+            maxLength={40}
+            value={renameEditor.value}
+            onChange={(e) => setRenameEditor({ value: e.target.value, error: '' })}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') submitRename();
+              if (e.key === 'Escape') setRenameEditor(null);
+            }}
+            className="px-3 py-1.5 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg w-48 text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+          />
+          <button
+            type="button"
+            onClick={submitRename}
+            className="px-3.5 py-1.5 text-sm font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors"
+          >
+            حفظ الاسم
+          </button>
+          <button
+            type="button"
+            onClick={() => setRenameEditor(null)}
+            className="px-3 py-1.5 text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors"
+          >
+            إلغاء
+          </button>
+          {renameEditor.error && (
+            <span role="alert" className="text-xs font-medium text-red-600 dark:text-red-400">
+              {renameEditor.error}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Inline Custom Sheet Delete Confirmation */}
+      {confirmDeleteSheet && !isCoreSheet && (
+        <div
+          role="alertdialog"
+          aria-labelledby="delete-sheet-confirm-title"
+          className="flex flex-wrap items-center justify-between gap-3 p-3.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-xl"
+        >
+          <p id="delete-sheet-confirm-title" className="text-sm font-medium text-red-900 dark:text-red-200">
+            هل تريد حذف صفحة &quot;{sheet.name}&quot; بالكامل؟ سيتم حذف جدولها والخلصانة المرتبطة بها.
+          </p>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                onDeleteSheet(sheetId);
+                setConfirmDeleteSheet(false);
+              }}
+              className="px-3.5 py-1.5 text-sm font-medium bg-red-600 hover:bg-red-700 text-white rounded-lg transition-colors"
+            >
+              تأكيد الحذف
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmDeleteSheet(false)}
+              className="px-3 py-1.5 text-sm font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors"
+            >
+              إلغاء
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Controls Toolbar */}
       <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-3">
