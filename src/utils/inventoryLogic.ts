@@ -1318,19 +1318,20 @@ export function computeLast30DaysSalesTrend(
 }
 
 export function computeMonthlyStats(data: InventoryData, yearMonth: string): MonthlyStatsResult {
-  const agg = new Map<string, number>();
+  const soldByLens = new Map<string, number>();
   let totalSoldUnits = 0;
 
   for (const sale of data.sales) {
-    const isoMonth = new Date(sale.t).toISOString().slice(0, 7);
-    const localMonth = toLocalYearMonth(sale.t);
-    if (isoMonth !== yearMonth && localMonth !== yearMonth) continue;
+    if (toLocalYearMonth(sale.t) !== yearMonth) continue;
+    const sold = Math.max(0, Math.floor(Number(sale.n) || 0));
+    if (sold === 0) continue;
     const key = `${sale.s}|${sale.r}|${sale.c}`;
-    agg.set(key, (agg.get(key) || 0) + sale.n);
-    totalSoldUnits += sale.n;
+    soldByLens.set(key, (soldByLens.get(key) || 0) + sold);
+    totalSoldUnits += sold;
   }
 
-  const fastMoving: MonthlyFastItem[] = Array.from(agg.entries())
+  const fastMoving: MonthlyFastItem[] = Array.from(soldByLens.entries())
+    .filter(([, sold]) => sold > 4)
     .sort((a, b) => b[1] - a[1])
     .slice(0, 15)
     .map(([key, sold]) => {
@@ -1345,10 +1346,9 @@ export function computeMonthlyStats(data: InventoryData, yearMonth: string): Mon
     if (!sheet) continue;
     for (const [key, qty] of Object.entries(sheet.q)) {
       if (qty <= 0) continue;
-      if (!agg.has(`${sId}|${key}`)) {
-        const [sph, cyl] = key.split('|');
-        slowMoving.push({ sheetId: sId, sph, cyl, qty });
-      }
+      const [sph, cyl] = key.split('|');
+      const sold = soldByLens.get(`${sId}|${key}`) || 0;
+      if (sold <= 4) slowMoving.push({ sheetId: sId, sph, cyl, qty });
     }
   }
   slowMoving.sort((a, b) => b.qty - a.qty);
@@ -1357,7 +1357,7 @@ export function computeMonthlyStats(data: InventoryData, yearMonth: string): Mon
     fastMoving,
     slowMoving: slowMoving.slice(0, 30),
     totalSoldUnits,
-    distinctSoldCount: agg.size,
+    distinctSoldCount: soldByLens.size,
   };
 }
 

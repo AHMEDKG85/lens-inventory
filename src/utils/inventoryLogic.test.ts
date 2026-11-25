@@ -129,6 +129,26 @@ test('computeMonthlyStats aggregates fast and slow moving lenses accurately', ()
   assert.equal(stats.slowMoving[0].qty, 12);
 });
 
+test('monthly sales stats count only stock leaving and classify at the five-unit threshold', () => {
+  const now = new Date('2026-11-15T12:00:00Z').getTime();
+  let state = createInitialInventory();
+  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '10', now).nextData;
+  assert.equal(computeMonthlyStats(state, '2026-11').totalSoldUnits, 0);
+
+  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '6', now + 1_000).nextData;
+  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '5', now + 2_000).nextData;
+  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '4', now + 3_000).nextData;
+  state = applyQuantityChange(state, 'plus', '2.00', '0.50', '8', now).nextData;
+  state = applyQuantityChange(state, 'plus', '2.00', '0.50', '4', now + 4_000).nextData;
+
+  const stats = computeMonthlyStats(state, '2026-11');
+  assert.equal(stats.totalSoldUnits, 10);
+  assert.equal(stats.fastMoving.length, 1);
+  assert.equal(stats.fastMoving[0].sold, 6);
+  assert.equal(stats.slowMoving.length, 1);
+  assert.equal(stats.slowMoving[0].sheetId, 'plus');
+});
+
 test('backup serialization and legacy JSON parsing round-trip cleanly', () => {
   let state = createInitialInventory();
   state = applyQuantityChange(state, 'minus', 'plano', '0.25', '9', 5000).nextData;

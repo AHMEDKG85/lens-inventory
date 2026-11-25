@@ -261,7 +261,7 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
           <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2">
             <Flame className="w-4 h-4 text-amber-600 dark:text-amber-400" aria-hidden="true" />
             <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-              عدسات بتخلص بسرعة (الأكثر بيعًا)
+              الأكثر مبيعًا (أكثر من 4 قطع خلال الشهر)
             </h2>
           </div>
           <div className="overflow-x-auto">
@@ -303,7 +303,7 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
           <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2">
             <Snail className="w-4 h-4 text-slate-500 dark:text-slate-400" aria-hidden="true" />
             <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-              عدسات بطيئة (في المخزن ولم تُبَع)
+              بطيئة البيع (4 قطع أو أقل خلال الشهر)
             </h2>
           </div>
           <div className="overflow-x-auto">
