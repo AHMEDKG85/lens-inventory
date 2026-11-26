@@ -367,23 +367,29 @@ export function SearchLensesView({
 
       const width = image.naturalWidth;
       const height = image.naturalHeight;
+      let decodedText = '';
+      try {
+        decodedText = (await reader.decodeFromImageElement(image)).getText();
+      } catch {
+        // Fall back to targeted, enlarged crops for photos with a small label.
+      }
+
       const crops = [
         { x: 0, y: 0, w: width, h: height },
         { x: width * 0.04, y: height * 0.15, w: width * 0.92, h: height * 0.7 },
         { x: width * 0.08, y: height * 0.28, w: width * 0.84, h: height * 0.48 },
       ];
-      let decodedText = '';
-      for (const crop of crops) {
-        const scale = Math.min(3, Math.max(1, 1800 / crop.w));
+      for (const crop of decodedText ? [] : crops) {
+        // Nearest-neighbor enlargement keeps narrow barcode bars crisp.
+        const scale = Math.min(3, Math.max(1, 1600 / crop.w));
         const canvas = document.createElement('canvas');
         canvas.width = Math.round(crop.w * scale);
         canvas.height = Math.round(crop.h * scale);
         const context = canvas.getContext('2d', { willReadFrequently: true });
         if (!context) continue;
 
-        context.imageSmoothingEnabled = scale > 1;
-        context.imageSmoothingQuality = 'high';
-        context.filter = 'grayscale(1) contrast(1.25)';
+        context.imageSmoothingEnabled = false;
+        context.filter = 'none';
         context.drawImage(
           image,
           crop.x,
@@ -399,8 +405,78 @@ export function SearchLensesView({
           decodedText = reader.decodeFromCanvas(canvas).getText();
           break;
         } catch {
-          // Try the next crop; labels can have large quiet areas around a small code.
+          // Try contrast and binary versions before moving to another crop.
         }
+
+        context.filter = 'grayscale(1) contrast(1.6)';
+        context.drawImage(
+          image,
+          crop.x,
+          crop.y,
+          crop.w,
+          crop.h,
+          0,
+          0,
+          canvas.width,
+          canvas.height,
+        );
+        try {
+          decodedText = reader.decodeFromCanvas(canvas).getText();
+          break;
+        } catch {
+          // Use thresholded copies to recover faded or low-contrast print.
+        }
+
+        const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
+        const histogram = new Uint32Array(256);
+        const luminance = new Uint8Array(pixels.width * pixels.height);
+        for (let i = 0, p = 0; i < pixels.data.length; i += 4, p += 1) {
+          const value = Math.round(
+            0.299 * pixels.data[i] + 0.587 * pixels.data[i + 1] + 0.114 * pixels.data[i + 2],
+          );
+          luminance[p] = value;
+          histogram[value] += 1;
+        }
+
+        const total = luminance.length;
+        let sum = 0;
+        for (let i = 0; i < histogram.length; i += 1) sum += i * histogram[i];
+        let backgroundWeight = 0;
+        let backgroundSum = 0;
+        let bestVariance = -1;
+        let threshold = 128;
+        for (let i = 0; i < histogram.length; i += 1) {
+          backgroundWeight += histogram[i];
+          if (backgroundWeight === 0) continue;
+          const foregroundWeight = total - backgroundWeight;
+          if (foregroundWeight === 0) break;
+          backgroundSum += i * histogram[i];
+          const meanBackground = backgroundSum / backgroundWeight;
+          const meanForeground = (sum - backgroundSum) / foregroundWeight;
+          const variance = backgroundWeight * foregroundWeight * (meanBackground - meanForeground) ** 2;
+          if (variance > bestVariance) {
+            bestVariance = variance;
+            threshold = i;
+          }
+        }
+
+        for (const cutoff of [Math.max(0, threshold - 18), threshold, Math.min(255, threshold + 18)]) {
+          for (let p = 0, i = 0; p < luminance.length; p += 1, i += 4) {
+            const value = luminance[p] < cutoff ? 0 : 255;
+            pixels.data[i] = value;
+            pixels.data[i + 1] = value;
+            pixels.data[i + 2] = value;
+            pixels.data[i + 3] = 255;
+          }
+          context.putImageData(pixels, 0, 0);
+          try {
+            decodedText = reader.decodeFromCanvas(canvas).getText();
+            break;
+          } catch {
+            // Try a nearby threshold; blurred bars can have soft edges.
+          }
+        }
+        if (decodedText) break;
       }
       if (!decodedText) throw new Error('No barcode found in image');
       handleResolvedCode(decodedText);
