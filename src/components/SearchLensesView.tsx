@@ -4,7 +4,7 @@ import {
   BrowserQRCodeSvgWriter,
   type IScannerControls,
 } from '@zxing/browser';
-import { DecodeHintType } from '@zxing/library';
+import { BarcodeFormat, DecodeHintType } from '@zxing/library';
 import {
   AlertTriangle,
   ArrowUpLeft,
@@ -55,6 +55,74 @@ interface SelectedLensTarget {
   cyl: string;
   barcodeCode?: string;
   barcodeSource?: 'mapping' | 'structured';
+}
+
+interface NativeBarcodeResult {
+  rawValue?: string;
+}
+
+interface NativeBarcodeDetector {
+  detect(source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement): Promise<NativeBarcodeResult[]>;
+}
+
+interface NativeBarcodeDetectorConstructor {
+  new (options?: { formats?: string[] }): NativeBarcodeDetector;
+  getSupportedFormats?: () => Promise<string[]>;
+}
+
+async function createNativeBarcodeDetector(): Promise<NativeBarcodeDetector | null> {
+  const Detector = (globalThis as typeof globalThis & {
+    BarcodeDetector?: NativeBarcodeDetectorConstructor;
+  }).BarcodeDetector;
+  if (!Detector) return null;
+
+  try {
+    const desiredFormats = [
+      'aztec', 'codabar', 'code_39', 'code_93', 'code_128', 'data_matrix',
+      'ean_8', 'ean_13', 'itf', 'pdf417', 'qr_code', 'upc_a', 'upc_e',
+    ];
+    const supported = await Detector.getSupportedFormats?.();
+    const formats = supported?.length
+      ? desiredFormats.filter((format) => supported.includes(format))
+      : undefined;
+    if (formats && formats.length === 0) return null;
+    return new Detector(formats ? { formats } : undefined);
+  } catch {
+    return null;
+  }
+}
+
+function createZXingReader(): BrowserMultiFormatReader {
+  const reader = new BrowserMultiFormatReader();
+  reader.setHints(
+    new Map<DecodeHintType, any>([
+      [DecodeHintType.TRY_HARDER, true],
+      [
+        DecodeHintType.POSSIBLE_FORMATS,
+        [
+          // The supplied lens package label uses Code 39, so try it first.
+          BarcodeFormat.CODE_39,
+          BarcodeFormat.CODE_128,
+          BarcodeFormat.CODE_93,
+          BarcodeFormat.CODABAR,
+          BarcodeFormat.ITF,
+          BarcodeFormat.EAN_13,
+          BarcodeFormat.EAN_8,
+          BarcodeFormat.UPC_A,
+          BarcodeFormat.UPC_E,
+          BarcodeFormat.QR_CODE,
+          BarcodeFormat.DATA_MATRIX,
+          BarcodeFormat.PDF_417,
+          BarcodeFormat.AZTEC,
+          BarcodeFormat.MICRO_QR_CODE,
+          BarcodeFormat.MAXICODE,
+          BarcodeFormat.RSS_14,
+          BarcodeFormat.RSS_EXPANDED,
+        ],
+      ],
+    ]),
+  );
+  return reader;
 }
 
 function getCameraErrorMessage(err: unknown): string {
@@ -206,8 +274,7 @@ export function SearchLensesView({
         return;
       }
 
-      const reader = new BrowserMultiFormatReader();
-      reader.setHints(new Map([[DecodeHintType.TRY_HARDER, true]]));
+      const reader = createZXingReader();
       try {
         const videoEl = videoRef.current;
         if (!videoEl) return;
@@ -215,8 +282,16 @@ export function SearchLensesView({
         const constraints: MediaStreamConstraints = {
           audio: false,
           video: selectedDeviceId
-            ? { deviceId: { exact: selectedDeviceId } }
-            : { facingMode: { ideal: 'environment' } },
+            ? {
+                deviceId: { exact: selectedDeviceId },
+                width: { ideal: 1920 },
+                height: { ideal: 1080 },
+              }
+            : {
+                facingMode: { ideal: 'environment' },
+                width: { ideal: 1920 },
+                height: { ideal: 1080 },
+              },
         };
 
         const controls = await reader.decodeFromConstraints(
@@ -251,6 +326,30 @@ export function SearchLensesView({
           }
         } catch {
           // Ignore device enumeration failure when permission was granted via constraints
+        }
+
+        const nativeDetector = await createNativeBarcodeDetector();
+        if (nativeDetector) {
+          const detectFromCamera = async () => {
+            if (cancelled) return;
+            const video = videoRef.current;
+            if (video && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+              try {
+                const found = await nativeDetector.detect(video);
+                if (!cancelled) {
+                  const value = found.find((item) => item.rawValue)?.rawValue;
+                  if (value) {
+                    handleResolvedCode(value);
+                    return;
+                  }
+                }
+              } catch {
+                // Keep ZXing active if the native detector cannot read this frame.
+              }
+            }
+            if (!cancelled) window.setTimeout(() => void detectFromCamera(), 250);
+          };
+          void detectFromCamera();
         }
       } catch (err) {
         if (!cancelled) {
@@ -359,8 +458,7 @@ export function SearchLensesView({
     setCameraError('');
     const objectUrl = URL.createObjectURL(file);
     try {
-      const reader = new BrowserMultiFormatReader();
-      reader.setHints(new Map([[DecodeHintType.TRY_HARDER, true]]));
+      const reader = createZXingReader();
       const image = new Image();
       image.src = objectUrl;
       await image.decode();
@@ -368,8 +466,16 @@ export function SearchLensesView({
       const width = image.naturalWidth;
       const height = image.naturalHeight;
       let decodedText = '';
+      const nativeDetector = await createNativeBarcodeDetector();
+      if (nativeDetector) {
+        try {
+          decodedText = (await nativeDetector.detect(image)).find((item) => item.rawValue)?.rawValue || '';
+        } catch {
+          // Continue with ZXing when the browser detector cannot process this photo.
+        }
+      }
       try {
-        decodedText = (await reader.decodeFromImageElement(image)).getText();
+        if (!decodedText) decodedText = (await reader.decodeFromImageElement(image)).getText();
       } catch {
         // Fall back to targeted, enlarged crops for photos with a small label.
       }
@@ -401,6 +507,14 @@ export function SearchLensesView({
           canvas.width,
           canvas.height,
         );
+        if (nativeDetector) {
+          try {
+            decodedText = (await nativeDetector.detect(canvas)).find((item) => item.rawValue)?.rawValue || '';
+            if (decodedText) break;
+          } catch {
+            // Continue with ZXing for browsers with limited native format support.
+          }
+        }
         try {
           decodedText = reader.decodeFromCanvas(canvas).getText();
           break;
