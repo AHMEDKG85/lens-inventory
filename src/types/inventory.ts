@@ -129,7 +129,7 @@ export interface MonthlySlowItem {
   sheetId: SheetId;
   sph: string;
   cyl: string;
-  qty: number;
+  sold: number;
 }
 
 export interface MonthlyStatsResult {

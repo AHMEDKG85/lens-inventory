@@ -4,6 +4,7 @@ import {
   BrowserQRCodeSvgWriter,
   type IScannerControls,
 } from '@zxing/browser';
+import { DecodeHintType } from '@zxing/library';
 import {
   AlertTriangle,
   ArrowUpLeft,
@@ -206,6 +207,7 @@ export function SearchLensesView({
       }
 
       const reader = new BrowserMultiFormatReader();
+      reader.setHints(new Map([[DecodeHintType.TRY_HARDER, true]]));
       try {
         const videoEl = videoRef.current;
         if (!videoEl) return;
@@ -358,8 +360,50 @@ export function SearchLensesView({
     const objectUrl = URL.createObjectURL(file);
     try {
       const reader = new BrowserMultiFormatReader();
-      const result = await reader.decodeFromImageUrl(objectUrl);
-      handleResolvedCode(result.getText());
+      reader.setHints(new Map([[DecodeHintType.TRY_HARDER, true]]));
+      const image = new Image();
+      image.src = objectUrl;
+      await image.decode();
+
+      const width = image.naturalWidth;
+      const height = image.naturalHeight;
+      const crops = [
+        { x: 0, y: 0, w: width, h: height },
+        { x: width * 0.04, y: height * 0.15, w: width * 0.92, h: height * 0.7 },
+        { x: width * 0.08, y: height * 0.28, w: width * 0.84, h: height * 0.48 },
+      ];
+      let decodedText = '';
+      for (const crop of crops) {
+        const scale = Math.min(3, Math.max(1, 1800 / crop.w));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(crop.w * scale);
+        canvas.height = Math.round(crop.h * scale);
+        const context = canvas.getContext('2d', { willReadFrequently: true });
+        if (!context) continue;
+
+        context.imageSmoothingEnabled = scale > 1;
+        context.imageSmoothingQuality = 'high';
+        context.filter = 'grayscale(1) contrast(1.25)';
+        context.drawImage(
+          image,
+          crop.x,
+          crop.y,
+          crop.w,
+          crop.h,
+          0,
+          0,
+          canvas.width,
+          canvas.height,
+        );
+        try {
+          decodedText = reader.decodeFromCanvas(canvas).getText();
+          break;
+        } catch {
+          // Try the next crop; labels can have large quiet areas around a small code.
+        }
+      }
+      if (!decodedText) throw new Error('No barcode found in image');
+      handleResolvedCode(decodedText);
     } catch {
       setCameraError('تعذر قراءة باركود واضح من هذه الصورة. جرّب صورة أوضح أو أدخل الكود يدويًا.');
     } finally {

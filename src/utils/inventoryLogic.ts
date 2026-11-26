@@ -1322,9 +1322,8 @@ export function computeMonthlyStats(data: InventoryData, yearMonth: string): Mon
   let totalSoldUnits = 0;
 
   for (const sale of data.sales) {
-    const isoMonth = new Date(sale.t).toISOString().slice(0, 7);
     const localMonth = toLocalYearMonth(sale.t);
-    if (isoMonth !== yearMonth && localMonth !== yearMonth) continue;
+    if (localMonth !== yearMonth) continue;
     const key = `${sale.s}|${sale.r}|${sale.c}`;
     agg.set(key, (agg.get(key) || 0) + sale.n);
     totalSoldUnits += sale.n;
@@ -1338,24 +1337,19 @@ export function computeMonthlyStats(data: InventoryData, yearMonth: string): Mon
       return { sheetId: s as SheetId, sph: r, cyl: c, sold };
     });
 
-  const orderedIds = getOrderedSheetIds(data);
-  const slowMoving: MonthlySlowItem[] = [];
-  for (const sId of orderedIds) {
-    const sheet = data.sheets[sId];
-    if (!sheet) continue;
-    for (const [key, qty] of Object.entries(sheet.q)) {
-      if (qty <= 0) continue;
-      if (!agg.has(`${sId}|${key}`)) {
-        const [sph, cyl] = key.split('|');
-        slowMoving.push({ sheetId: sId, sph, cyl, qty });
-      }
-    }
-  }
-  slowMoving.sort((a, b) => b.qty - a.qty);
+  // Compare only lenses that actually sold during this month. Newly added stock
+  // has no sale history, so it must not be labeled as a slow seller.
+  const slowMoving: MonthlySlowItem[] = Array.from(agg.entries())
+    .sort((a, b) => a[1] - b[1])
+    .slice(0, 15)
+    .map(([key, sold]) => {
+      const [s, r, c] = key.split('|');
+      return { sheetId: s as SheetId, sph: r, cyl: c, sold };
+    });
 
   return {
     fastMoving,
-    slowMoving: slowMoving.slice(0, 30),
+    slowMoving,
     totalSoldUnits,
     distinctSoldCount: agg.size,
   };

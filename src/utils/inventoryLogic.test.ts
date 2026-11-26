@@ -114,19 +114,20 @@ test('searchLenses detects +/- prefixes and prioritizes stocked items', () => {
   assert.ok(allRes[0].qty > 0);
 });
 
-test('computeMonthlyStats aggregates fast and slow moving lenses accurately', () => {
+test('computeMonthlyStats compares only lenses sold during the selected month', () => {
   const now = new Date('2026-11-15T12:00:00Z').getTime();
   let state = createInitialInventory();
   state = applyQuantityChange(state, 'minus', '1.00', '0.25', '10', now).nextData;
   state = applyQuantityChange(state, 'minus', '1.00', '0.25', '4', now + 1000).nextData; // sold 6
-  state = applyQuantityChange(state, 'plus', '2.00', '0.50', '12', now).nextData; // unsold slow item
+  state = applyQuantityChange(state, 'plus', '2.00', '0.50', '12', now).nextData; // new stock is not a sale
 
   const stats = computeMonthlyStats(state, '2026-11');
   assert.equal(stats.totalSoldUnits, 6);
   assert.equal(stats.fastMoving[0].sph, '1.00');
   assert.equal(stats.fastMoving[0].sold, 6);
-  assert.equal(stats.slowMoving[0].sheetId, 'plus');
-  assert.equal(stats.slowMoving[0].qty, 12);
+  assert.equal(stats.slowMoving.length, 1);
+  assert.equal(stats.slowMoving[0].sheetId, 'minus');
+  assert.equal(stats.slowMoving[0].sold, 6);
 });
 
 test('backup serialization and legacy JSON parsing round-trip cleanly', () => {

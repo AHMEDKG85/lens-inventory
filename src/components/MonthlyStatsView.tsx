@@ -303,7 +303,7 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
           <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2">
             <Snail className="w-4 h-4 text-slate-500 dark:text-slate-400" aria-hidden="true" />
             <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-              عدسات بطيئة (في المخزن ولم تُبَع)
+              الأقل مبيعًا خلال الشهر
             </h2>
           </div>
           <div className="overflow-x-auto">
@@ -311,14 +311,14 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
               <thead>
                 <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300">
                   <th scope="col" className="px-4 py-2.5">العدسة</th>
-                  <th scope="col" className="px-4 py-2.5">الكمية الموجودة</th>
+                  <th scope="col" className="px-4 py-2.5">الكمية المباعة</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {stats.slowMoving.length === 0 ? (
                   <tr>
                     <td colSpan={2} className="px-4 py-6 text-center text-slate-500 dark:text-slate-400">
-                      لا يوجد مخزون راكد حاليًا.
+                      لا توجد مبيعات كافية للمقارنة في هذا الشهر.
                     </td>
                   </tr>
                 ) : (
@@ -330,7 +330,7 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
                         </div>
                       </td>
                       <td className="px-4 py-2.5 font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                        {item.qty}
+                        {item.sold}
                       </td>
                     </tr>
                   ))
@@ -342,7 +342,7 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
       </div>
 
       <p className="text-xs text-slate-500 dark:text-slate-400">
-        تُحسب الإحصائيات تلقائيًا من النقص المسجل في الجداول عند تفعيل وضع البيع.
+        تُحسب الأكثر والأقل مبيعًا من حركات البيع المسجلة خلال الشهر المحدد. إضافة المخزون لا تُسجّل كمبيعات.
       </p>
     </section>
   );
