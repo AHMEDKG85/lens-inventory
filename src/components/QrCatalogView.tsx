@@ -88,7 +88,16 @@ export function QrCatalogView({ data }: QrCatalogViewProps) {
         {filtered.map((item) => <article key={item.key} className="print-avoid-break rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3 flex flex-col items-center text-center shadow-sm">
           <div className="text-sm font-bold text-slate-900 dark:text-white">{item.sheetName}</div>
           <div className="mt-1 text-[11px] font-semibold text-blue-700 dark:text-blue-300">{item.sheetId === 'minus' ? 'سالب' : item.sheetId === 'plus' ? 'موجب' : item.sheetId === 'mix' ? 'Mix / مختلط' : 'صفحة إضافية'}</div>
-          <div className="mt-1 text-xs text-slate-500">SPH: <b dir="ltr">{item.sph}</b>　CYL: <b dir="ltr">{item.cyl}</b></div>
+          <div className="mt-2 grid w-full grid-cols-2 gap-2 text-xs" aria-label={`مقاسات العدسة: SPH ${item.sph} و CYL ${item.cyl}`}>
+            <div className="flex min-w-0 items-center justify-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 print:bg-slate-50 print:border-slate-300 px-2 py-1.5">
+              <span className="font-bold text-slate-600 dark:text-slate-300 print:text-slate-700">SPH:</span>
+              <b dir="ltr" className="font-mono text-slate-900 dark:text-white print:text-slate-900">{item.sph}</b>
+            </div>
+            <div className="flex min-w-0 items-center justify-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 print:bg-slate-50 print:border-slate-300 px-2 py-1.5">
+              <span className="font-bold text-slate-600 dark:text-slate-300 print:text-slate-700">CYL:</span>
+              <b dir="ltr" className="font-mono text-slate-900 dark:text-white print:text-slate-900">{item.cyl}</b>
+            </div>
+          </div>
           <div ref={setQrRef(item.key)} className="w-32 h-32 max-w-full my-2 bg-white p-1 rounded" />
           <div className="text-xs text-slate-600 dark:text-slate-300">الكمية المتاحة: <b className="tabular-nums">{item.qty}</b></div>
           <button type="button" onClick={() => downloadQr(item)} className="mt-2 inline-flex items-center gap-1 text-xs text-blue-600 hover:text-blue-700 print:hidden"><Download className="w-3.5 h-3.5" /> تنزيل QR</button>
