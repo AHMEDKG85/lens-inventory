@@ -27,7 +27,7 @@ export const LOCAL_STORAGE_KEY = 'lens_inventory_v1';
 export const THEME_STORAGE_KEY = 'lens_theme';
 export const SHEET_IDS: SheetId[] = ['minus', 'plus', 'mix'];
 export const CORE_SHEET_IDS: readonly string[] = ['minus', 'plus', 'mix'];
-export const RESERVED_TAB_IDS: readonly string[] = ['fin', 'search', 'stats', 'cloud'];
+export const RESERVED_TAB_IDS: readonly string[] = ['fin', 'search', 'stats', 'cloud', 'qr'];
 export const MAX_SHEETS = 30;
 export const DEFAULT_SHEET_THRESHOLD = 2;
 export const DEFAULT_LOW_THRESHOLDS: LowThresholds = {
@@ -773,8 +773,63 @@ function detectSheetFromBarcodeText(
   return 'minus';
 }
 
-export function buildLensQRPayload(sheetId: SheetId, sph: string, cyl: string): string {
-  return JSON.stringify({ s: sheetId, r: sph, c: cyl });
+export interface LensQrCatalogItem {
+  key: string;
+  sheetId: SheetId;
+  sheetName: string;
+  sph: string;
+  cyl: string;
+  qty: number;
+}
+
+/**
+ * Build one QR catalog entry per stocked SPH (row) × CYL (column) cell.
+ * Includes every sheet (minus, plus, mix, and user-created sheets), while
+ * excluding empty/zero/negative quantities because they are not available stock.
+ */
+export function getLensQrCatalogItems(
+  data: Pick<InventoryData, 'sheets'> & { sheetOrder?: SheetId[] },
+): LensQrCatalogItem[] {
+  const items: LensQrCatalogItem[] = [];
+  for (const sheetId of getOrderedSheetIds(data)) {
+    const sheet = data.sheets[sheetId];
+    if (!sheet) continue;
+    // Rows are SPH; columns are CYL. Keep this order consistent with the matrix.
+    for (const sph of sheet.rows) {
+      for (const cyl of sheet.cols) {
+        const qty = Math.floor(Number(sheet.q[cellKey(sph, cyl)] ?? 0));
+        if (!Number.isFinite(qty) || qty <= 0) continue;
+        items.push({
+          key: `${sheetId}::${sph}::${cyl}`,
+          sheetId,
+          sheetName: sheet.name,
+          sph,
+          cyl,
+          qty,
+        });
+      }
+    }
+  }
+  return items;
+}
+
+export function buildLensQRPayload(
+  sheetId: SheetId,
+  sph: string,
+  cyl: string,
+  sheetName?: string,
+  qty?: number,
+): string {
+  // Keep s/r/c as the canonical keys so older scanners remain compatible.
+  // Extra descriptive fields make labels self-identifying without changing lookup.
+  return JSON.stringify({
+    s: sheetId,
+    r: sph,
+    c: cyl,
+    ...(sheetName ? { name: sheetName } : {}),
+    ...(Number.isFinite(qty) ? { qty: Math.max(0, Math.floor(Number(qty))) } : {}),
+    axes: { rows: 'SPH', columns: 'CYL' },
+  });
 }
 
 export function parseStructuredLensBarcode(

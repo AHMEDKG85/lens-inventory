@@ -2,7 +2,7 @@ export type CoreSheetId = 'minus' | 'plus' | 'mix';
 
 export type SheetId = string;
 
-export type ReservedTabId = 'fin' | 'search' | 'stats' | 'cloud';
+export type ReservedTabId = 'fin' | 'search' | 'stats' | 'cloud' | 'qr';
 
 export type TabId = SheetId | ReservedTabId;
 

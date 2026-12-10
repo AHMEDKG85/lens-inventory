@@ -7,6 +7,7 @@ import {
   Moon,
   PackageX,
   Plus,
+  QrCode,
   Search,
   Sun,
   WifiOff,
@@ -48,6 +49,7 @@ export function TopNav({
     { id: 'fin', label: 'الخلصانة', icon: PackageX, count: finishedCount },
     { id: 'search', label: 'بحث', icon: Search },
     { id: 'stats', label: 'الإحصائيات', icon: BarChart3 },
+    { id: 'qr', label: 'أكواد QR', icon: QrCode },
   ];
 
   const syncLabel = !isOnline

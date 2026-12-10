@@ -16,6 +16,7 @@ import {
   finishedDocId,
   formatFirebaseAuthError,
   getOrderedSheetIds,
+  getLensQrCatalogItems,
   groupFinishedLensesBySheet,
   isOfflineOrNetworkError,
   linkBarcodeToLens,
@@ -395,3 +396,31 @@ test('custom user pages (-b.n) support creation, rename, search, QR, thresholds,
   assert.equal(getOrderedSheetIds(deleted.nextData).includes(customId), false);
 });
 
+
+test('QR catalog includes stocked measurements from minus, plus, mix, and custom sheets with SPH rows and CYL columns', () => {
+  const data = createInitialInventory();
+  data.sheets.minus.q['1.00|0.50'] = 3;
+  data.sheets.plus.q['2.00|0.75'] = 4;
+  data.sheets.mix.q['1.25|0.25'] = 5;
+  const custom = addCustomSheet(data, { name: 'Special', template: 'minimal', lowThreshold: 2 });
+  assert.equal(custom.ok, true);
+  if (!custom.ok) return;
+  custom.nextData.sheets[custom.newSheetId].q['plano|plano'] = 1;
+  custom.nextData.sheets.minus.q['3.00|1.00'] = 0;
+
+  const catalog = getLensQrCatalogItems(custom.nextData);
+  assert.deepEqual(catalog.map((item) => [item.sheetId, item.sph, item.cyl, item.qty]), [
+    ['minus', '1.00', '0.50', 3],
+    ['plus', '2.00', '0.75', 4],
+    ['mix', '1.25', '0.25', 5],
+    [custom.newSheetId, 'plano', 'plano', 1],
+  ]);
+  assert.equal(catalog[0].key, 'minus::1.00::0.50');
+
+  // QR keeps the legacy scanner keys while embedding human-readable stock metadata.
+  const payload = JSON.parse(buildLensQRPayload('plus', '2.00', '0.75', '(+) B-N', 4));
+  assert.deepEqual(
+    { sheet: payload.s, sph: payload.r, cyl: payload.c, name: payload.name, qty: payload.qty, axes: payload.axes },
+    { sheet: 'plus', sph: '2.00', cyl: '0.75', name: '(+) B-N', qty: 4, axes: { rows: 'SPH', columns: 'CYL' } },
+  );
+});

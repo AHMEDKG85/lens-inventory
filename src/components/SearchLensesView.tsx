@@ -675,21 +675,6 @@ export function SearchLensesView({
       <div className="flex flex-wrap items-center justify-between gap-3 p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl">
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-2">
-            <label htmlFor="search-sph" className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-              SPH
-            </label>
-            <input
-              id="search-sph"
-              type="text"
-              dir="ltr"
-              placeholder="مثال -1.25"
-              value={sphQuery}
-              onChange={(e) => setSphQuery(e.target.value)}
-              className="w-32 sm:w-36 px-3 py-2 text-sm font-mono bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-500"
-            />
-          </div>
-
-          <div className="flex items-center gap-2">
             <label htmlFor="search-cyl" className="text-xs font-semibold text-slate-600 dark:text-slate-300">
               CYL
             </label>
@@ -700,6 +685,21 @@ export function SearchLensesView({
               placeholder="مثال 0.50"
               value={cylQuery}
               onChange={(e) => setCylQuery(e.target.value)}
+              className="w-32 sm:w-36 px-3 py-2 text-sm font-mono bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-500"
+            />
+          </div>
+
+          <div className="flex items-center gap-2">
+            <label htmlFor="search-sph" className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+              SPH
+            </label>
+            <input
+              id="search-sph"
+              type="text"
+              dir="ltr"
+              placeholder="مثال -1.25"
+              value={sphQuery}
+              onChange={(e) => setSphQuery(e.target.value)}
               className="w-32 sm:w-36 px-3 py-2 text-sm font-mono bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-500"
             />
           </div>

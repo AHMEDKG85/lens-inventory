@@ -15,6 +15,7 @@ import { CloudSyncView } from './components/CloudSyncView';
 import { FinishedLensesView } from './components/FinishedLensesView';
 import { MonthlyStatsView } from './components/MonthlyStatsView';
 import { SearchLensesView } from './components/SearchLensesView';
+import { QrCatalogView } from './components/QrCatalogView';
 import { SheetMatrixView } from './components/SheetMatrixView';
 import { TopNav } from './components/TopNav';
 import {
@@ -817,7 +818,7 @@ export default function App() {
   );
 
   const activeSheet =
-    activeTab !== 'fin' && activeTab !== 'search' && activeTab !== 'stats' && activeTab !== 'cloud'
+    activeTab !== 'fin' && activeTab !== 'search' && activeTab !== 'stats' && activeTab !== 'cloud' && activeTab !== 'qr'
       ? data.sheets[activeTab]
       : undefined;
 
@@ -886,6 +887,8 @@ export default function App() {
             onUnlinkBarcode={handleUnlinkBarcode}
           />
         )}
+
+        {activeTab === 'qr' && <QrCatalogView data={data} />}
 
         {activeTab === 'stats' && (
           <MonthlyStatsView data={data} onClearSales={handleClearSales} />
