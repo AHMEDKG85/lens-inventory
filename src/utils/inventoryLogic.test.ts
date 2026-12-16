@@ -4,23 +4,38 @@ import {
   addAxisValue,
   addCustomSheet,
   applyQuantityChange,
+  applyStockDelta,
   barcodeDocId,
+  buildFinishedCsv,
   buildLensQRPayload,
+  buildPurchaseOrderCsv,
+  buildPurchaseOrderRows,
   buildRedirectBlockedAuthError,
+  buildSalesCsv,
+  buildStockCsv,
+  computeAuditVariances,
   computeDetailedInventoryReport,
   computeLast30DaysSalesTrend,
   computeLowStockAlerts,
   computeMonthlyStats,
+  computeMonthlySummariesFromSales,
+  createAuditSession,
   createInitialInventory,
   deleteCustomSheet,
+  escapeCsvCell,
+  finalizeAndApplyAudit,
   finishedDocId,
   formatFirebaseAuthError,
-  getOrderedSheetIds,
+  formatPurchaseOrderWhatsappText,
   getLensQrCatalogItems,
+  getOrderedSheetIds,
   groupFinishedLensesBySheet,
+  hasMeaningfulLocalInventory,
   isOfflineOrNetworkError,
   linkBarcodeToLens,
   markLensArrived,
+  MAX_QUANTITIES_PER_SHEET,
+  mergeLocalAndCloudInventory,
   normalizeBarcodeValue,
   normalizePower,
   parseLegacyOrCurrentBackup,
@@ -33,6 +48,7 @@ import {
   searchLenses,
   serializeBackup,
   serializePendingSyncState,
+  setAuditCellCount,
   shouldFlagRedirectSessionLost,
 } from './inventoryLogic';
 
@@ -115,20 +131,36 @@ test('searchLenses detects +/- prefixes and prioritizes stocked items', () => {
   assert.ok(allRes[0].qty > 0);
 });
 
-test('computeMonthlyStats compares only lenses sold during the selected month', () => {
-  const now = new Date('2026-11-15T12:00:00Z').getTime();
+test('computeMonthlyStats aggregates sales and detects slow-moving stocked lenses accurately', () => {
+  const dayMs = 24 * 60 * 60 * 1000;
+  const refNow = new Date('2026-11-25T12:00:00Z').getTime();
   let state = createInitialInventory();
-  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '10', now).nextData;
-  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '4', now + 1000).nextData; // sold 6
-  state = applyQuantityChange(state, 'plus', '2.00', '0.50', '12', now).nextData; // new stock is not a sale
+  // Active recent sale in Nov 2026
+  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '10', refNow - 5 * dayMs).nextData;
+  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '4', refNow - 2 * dayMs).nextData; // sold 6, still has qty=4
+  // Stocked with old sale (> 60 days ago) -> slow moving
+  state = applyQuantityChange(state, 'plus', '2.00', '0.50', '5', refNow - 80 * dayMs).nextData;
+  state = applyQuantityChange(state, 'plus', '2.00', '0.50', '3', refNow - 70 * dayMs).nextData; // sold 2 in Sep, qty=3
+  // Stocked with never any sale -> slow moving (highest priority)
+  state = applyQuantityChange(state, 'plus', '3.00', '0.25', '8', refNow - 10 * dayMs).nextData;
+  state = applyQuantityChange(state, 'mix', '0.50', 'plano', '12', refNow - 10 * dayMs).nextData;
 
-  const stats = computeMonthlyStats(state, '2026-11');
+  const stats = computeMonthlyStats(state, '2026-11', 60, refNow);
   assert.equal(stats.totalSoldUnits, 6);
+  assert.equal(stats.distinctSoldCount, 1);
   assert.equal(stats.fastMoving[0].sph, '1.00');
   assert.equal(stats.fastMoving[0].sold, 6);
-  assert.equal(stats.slowMoving.length, 1);
-  assert.equal(stats.slowMoving[0].sheetId, 'minus');
-  assert.equal(stats.slowMoving[0].sold, 6);
+
+  // Slow moving excludes recently sold (minus 1.00/0.25), puts never-sold first (sorted by qty desc), then old sale
+  assert.equal(stats.slowMoving.length, 3);
+  assert.deepEqual(
+    stats.slowMoving.map((item) => [item.sheetId, item.sph, item.qty, item.lastSaleAt]),
+    [
+      ['mix', '0.50', 12, null],
+      ['plus', '3.00', 8, null],
+      ['plus', '2.00', 3, refNow - 70 * dayMs],
+    ],
+  );
 });
 
 test('backup serialization and legacy JSON parsing round-trip cleanly', () => {
@@ -404,7 +436,7 @@ test('QR catalog includes stocked measurements from minus, plus, mix, and custom
   data.sheets.mix.q['1.25|0.25'] = 5;
   const custom = addCustomSheet(data, { name: 'Special', template: 'minimal', lowThreshold: 2 });
   assert.equal(custom.ok, true);
-  if (!custom.ok) return;
+  if (!custom.ok || !custom.newSheetId) return;
   custom.nextData.sheets[custom.newSheetId].q['plano|plano'] = 1;
   custom.nextData.sheets.minus.q['3.00|1.00'] = 0;
 
@@ -417,10 +449,293 @@ test('QR catalog includes stocked measurements from minus, plus, mix, and custom
   ]);
   assert.equal(catalog[0].key, 'minus::1.00::0.50');
 
-  // QR keeps the legacy scanner keys while embedding human-readable stock metadata.
-  const payload = JSON.parse(buildLensQRPayload('plus', '2.00', '0.75', '(+) B-N', 4));
+  // QR keeps the canonical keys without mutable qty while staying backward-compatible with old QRs containing qty.
+  const payload = JSON.parse(buildLensQRPayload('plus', '2.00', '0.75', '(+) B-N'));
   assert.deepEqual(
-    { sheet: payload.s, sph: payload.r, cyl: payload.c, name: payload.name, qty: payload.qty, axes: payload.axes },
-    { sheet: 'plus', sph: '2.00', cyl: '0.75', name: '(+) B-N', qty: 4, axes: { rows: 'SPH', columns: 'CYL' } },
+    { sheet: payload.s, sph: payload.r, cyl: payload.c, name: payload.name, hasQty: 'qty' in payload, axes: payload.axes },
+    { sheet: 'plus', sph: '2.00', cyl: '0.75', name: '(+) B-N', hasQty: false, axes: { rows: 'SPH', columns: 'CYL' } },
+  );
+  assert.deepEqual(
+    parseStructuredLensBarcode('{"s":"plus","r":"2.00","c":"0.75","qty":99}', custom.nextData),
+    { sheetId: 'plus', sph: '2.00', cyl: '0.75' },
   );
 });
+
+test('applyQuantityChange rejects non-integer/negative/alpha inputs without mutating state', () => {
+  let state = createInitialInventory();
+  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '5', 1000).nextData;
+
+  for (const invalid of ['abc', '1.5', '-3', '١.٥', '1e2']) {
+    const res = applyQuantityChange(state, 'minus', '1.00', '0.25', invalid, 2000);
+    assert.equal(res.changed, false);
+    assert.ok(res.error && res.error.length > 0);
+    assert.equal(res.nextData.sheets.minus.q['1.00|0.25'], 5);
+    assert.equal(res.nextData.finished.length, 0);
+    assert.equal(res.nextData.sales.length, 0);
+  }
+
+  // Arabic integer digits are accepted
+  const arabicRes = applyQuantityChange(state, 'minus', '1.00', '0.25', '٣', 3000);
+  assert.equal(arabicRes.changed, true);
+  assert.equal(arabicRes.nextData.sheets.minus.q['1.00|0.25'], 3);
+  assert.ok(arabicRes.saleAdded?.id);
+});
+
+test('applyQuantityChange enforces 2500 stocked cells limit per sheet', () => {
+  const state = createInitialInventory();
+  for (let i = 0; i < MAX_QUANTITIES_PER_SHEET; i += 1) {
+    state.sheets.minus.q[`r${i}|0.25`] = 1;
+  }
+  const blocked = applyQuantityChange(state, 'minus', '1.00', '0.25', '2', 1000);
+  assert.equal(blocked.changed, false);
+  assert.ok(blocked.error?.includes('2500'));
+});
+
+test('movement kinds differentiate sales, corrections, damaged, receives, returns, and legacy backups', () => {
+  const now = new Date('2026-11-20T12:00:00Z').getTime();
+  let state = createInitialInventory();
+  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '10', now).nextData;
+
+  // Sale (-3)
+  const saleStep = applyQuantityChange(state, 'minus', '1.00', '0.25', '7', now + 1000, {
+    movementKind: 'sale',
+  });
+  assert.equal(saleStep.saleAdded?.kind, 'sale');
+  assert.ok(saleStep.saleAdded?.id);
+  state = saleStep.nextData;
+
+  // Correction (-2) -> ignored in sales stats
+  const corrStep = applyQuantityChange(state, 'minus', '1.00', '0.25', '5', now + 2000, {
+    movementKind: 'correction',
+  });
+  assert.equal(corrStep.saleAdded?.kind, 'correction');
+  state = corrStep.nextData;
+
+  // Damaged (-1) -> ignored in sales stats
+  const dmgStep = applyQuantityChange(state, 'minus', '1.00', '0.25', '4', now + 3000, {
+    movementKind: 'damaged',
+  });
+  assert.equal(dmgStep.saleAdded?.kind, 'damaged');
+  state = dmgStep.nextData;
+
+  // Receive (+6) -> stock goes 4 -> 10, ignored in sales stats
+  const recvStep = applyStockDelta(state, 'minus', '1.00', '0.25', '٦', 'receive', now + 4000);
+  assert.equal(recvStep.changed, true);
+  assert.equal(recvStep.nextData.sheets.minus.q['1.00|0.25'], 10);
+  assert.equal(recvStep.saleAdded?.kind, 'receive');
+  state = recvStep.nextData;
+
+  // Return (+1) -> stock goes 10 -> 11, subtracts 1 from net sold (3 - 1 = 2)
+  const retStep = applyStockDelta(state, 'minus', '1.00', '0.25', 1, 'return', now + 5000);
+  assert.equal(retStep.nextData.sheets.minus.q['1.00|0.25'], 11);
+  assert.equal(retStep.saleAdded?.kind, 'return');
+  state = retStep.nextData;
+
+  const stats = computeMonthlyStats(state, '2026-11', 60, now + 6000);
+  assert.equal(stats.totalSoldUnits, 2);
+  const trend = computeLast30DaysSalesTrend(state.sales, now + 6000);
+  assert.equal(trend.total30Days, 2);
+
+  // Legacy backup without kind defaults to 'sale' and receives an id
+  const legacyRestored = parseLegacyOrCurrentBackup(
+    JSON.stringify({
+      sheets: state.sheets,
+      sales: [{ t: now, s: 'minus', r: '1.00', c: '0.25', n: 4 }],
+    }),
+  );
+  assert.equal(legacyRestored.sales[0].kind, 'sale');
+  assert.ok(legacyRestored.sales[0].id);
+});
+
+test('hasMeaningfulLocalInventory distinguishes empty default state from populated data', () => {
+  const empty = createInitialInventory();
+  assert.equal(hasMeaningfulLocalInventory(empty), false);
+
+  const withQty = applyQuantityChange(empty, 'minus', '1.00', '0.25', '2', 1000).nextData;
+  assert.equal(hasMeaningfulLocalInventory(withQty), true);
+
+  const withCustomSheet = addCustomSheet(empty, { name: 'Custom' }, 1000).nextData;
+  assert.equal(hasMeaningfulLocalInventory(withCustomSheet), true);
+});
+
+test('mergeLocalAndCloudInventory keeps cloud stock while unioning sales, finished, barcodes, and custom sheets', () => {
+  let cloud = createInitialInventory();
+  cloud = applyQuantityChange(cloud, 'minus', '1.00', '0.25', '10', 1000).nextData;
+  cloud = applyQuantityChange(cloud, 'minus', '1.00', '0.25', '7', 2000).nextData; // cloud sale 3
+  cloud = linkBarcodeToLens(cloud, '111', 'minus', '1.00', '0.25', 2500).nextData;
+
+  let local = createInitialInventory();
+  local = applyQuantityChange(local, 'minus', '1.00', '0.25', '99', 1500).nextData; // collides on qty -> cloud wins (7)
+  local = applyQuantityChange(local, 'plus', '2.00', '0.50', '1', 2100).nextData;
+  local = applyQuantityChange(local, 'plus', '2.00', '0.50', '0', 2200).nextData; // finished + sale
+  local = linkBarcodeToLens(local, '222', 'plus', '2.00', '0.50', 2600).nextData;
+  const customAdded = addCustomSheet(local, { name: 'LocalOnly', template: 'minimal' }, 2700);
+  assert.equal(customAdded.ok, true);
+  local = customAdded.nextData;
+  const customId = customAdded.newSheetId!;
+  local = applyQuantityChange(local, customId, 'plano', 'plano', '4', 2800).nextData;
+
+  // Include a shared sale object in local to ensure no duplication
+  local.sales = [...local.sales, cloud.sales[0]];
+
+  const merged = mergeLocalAndCloudInventory(local, cloud, 3000);
+  // Cloud wins existing cell quantities
+  assert.equal(merged.sheets.minus.q['1.00|0.25'], 7);
+  // Local custom sheet and its quantities preserved
+  assert.equal(merged.sheets[customId]?.q['plano|plano'], 4);
+  // Sales unioned without duplicate of shared sale id
+  const ids = merged.sales.map((s) => s.id);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.equal(ids.length, 2);
+  // Finished & barcodes unioned
+  assert.equal(merged.finished.length, 1);
+  assert.ok(merged.barcodes['111']);
+  assert.ok(merged.barcodes['222']);
+});
+
+test('computeMonthlySummariesFromSales archives old months and computeMonthlyStats falls back to summary', () => {
+  const augMs = new Date('2026-08-12T10:00:00Z').getTime();
+  let state = createInitialInventory();
+  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '10', augMs).nextData;
+  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '6', augMs + 1000).nextData; // sold 4
+  state = applyStockDelta(state, 'minus', '1.00', '0.25', 1, 'return', augMs + 2000).nextData; // net 3
+
+  const summaries = computeMonthlySummariesFromSales(state.sales, undefined, augMs + 5000);
+  assert.equal(summaries['2026-08']?.totalSoldUnits, 3);
+  assert.equal(summaries['2026-08']?.returnUnits, 1);
+  assert.equal(summaries['2026-08']?.bySheet.minus, 3);
+
+  // Even when live sales array only holds recent 90 days (aug sales omitted), stats fall back to summary
+  const archivedState = {
+    ...state,
+    sales: [],
+    monthlySummaries: summaries,
+  };
+  const augStats = computeMonthlyStats(archivedState, '2026-08');
+  assert.equal(augStats.fromSummary, true);
+  assert.equal(augStats.totalSoldUnits, 3);
+  assert.equal(augStats.distinctSoldCount, 1);
+});
+
+test('removeAxisValue returns removedCellKeys for FieldPath deleteField sync', () => {
+  let state = createInitialInventory();
+  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '2', 1000).nextData;
+  state = applyQuantityChange(state, 'minus', '1.00', '0.50', '5', 1000).nextData;
+  const removed = removeAxisValue(state, 'minus', 'row', '1.00');
+  assert.equal(removed.ok, true);
+  assert.deepEqual([...(removed.removedCellKeys || [])].sort(), ['1.00|0.25', '1.00|0.50']);
+});
+
+test('coverageDays and Purchase Order builder compute expected depletion and WhatsApp text', () => {
+  const now = new Date('2026-11-20T12:00:00Z').getTime();
+  let state = createInitialInventory();
+  state.lowThresholds.minus = 5;
+  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '32', now - 10 * 86400000).nextData;
+  // Sold 30 units over last 30 days -> 1/day -> remaining qty 2 has ~2 coverage days
+  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '2', now - 1 * 86400000).nextData;
+  // Finished item
+  state = applyQuantityChange(state, 'minus', '2.00', '0.50', '1', now - 2 * 86400000).nextData;
+  state = applyQuantityChange(state, 'minus', '2.00', '0.50', '0', now - 1 * 86400000).nextData;
+
+  const alerts = computeLowStockAlerts(state, now);
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].coverageDays, 2);
+
+  const stats = computeMonthlyStats(state, '2026-11', 60, now);
+  assert.equal(stats.fastMoving[0].coverageDays, 2);
+
+  const poRows = buildPurchaseOrderRows(state, alerts, true);
+  assert.equal(poRows.length, 2);
+  // 1.00|0.25 threshold 5 - qty 2 = 3; 2.00|0.50 finished -> threshold 5
+  const lowRow = poRows.find((r) => r.sph === '1.00');
+  const finRow = poRows.find((r) => r.sph === '2.00');
+  assert.equal(lowRow?.suggestedQty, 3);
+  assert.equal(finRow?.suggestedQty, 5);
+
+  const whatsapp = formatPurchaseOrderWhatsappText(poRows, '2026-11-20');
+  assert.ok(whatsapp.includes('SPH 1.00 / CYL 0.25'));
+  assert.ok(whatsapp.includes('إجمالي القطع المطلوبة: 8'));
+});
+
+test('CSV exports emit UTF-8 BOM, escape quotes/formulas safely, and serialize all views', () => {
+  const now = new Date('2026-11-20T12:00:00Z').getTime();
+  let state = createInitialInventory();
+  state.sheets.minus.name = '=CMD()';
+  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '5', now).nextData;
+  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '3', now + 1000).nextData;
+  state = applyQuantityChange(state, 'plus', '2.00', '0.50', '1', now).nextData;
+  state = applyQuantityChange(state, 'plus', '2.00', '0.50', '0', now + 2000).nextData;
+
+  assert.equal(escapeCsvCell('=1+1'), "'=1+1");
+  assert.equal(escapeCsvCell('-1.25'), '-1.25');
+
+  const stockCsv = buildStockCsv(state);
+  assert.equal(stockCsv.startsWith('\uFEFF'), true);
+  assert.ok(stockCsv.includes("'=CMD()"));
+  assert.ok(stockCsv.includes('1.00,0.25,3'));
+
+  const salesCsv = buildSalesCsv(state, { yearMonth: '2026-11' });
+  assert.equal(salesCsv.startsWith('\uFEFF'), true);
+  assert.ok(salesCsv.includes('بيع'));
+
+  const finishedCsv = buildFinishedCsv(state);
+  assert.equal(finishedCsv.startsWith('\uFEFF'), true);
+  assert.ok(finishedCsv.includes('2.00,0.50'));
+
+  const poCsv = buildPurchaseOrderCsv(buildPurchaseOrderRows(state, computeLowStockAlerts(state, now), true));
+  assert.equal(poCsv.startsWith('\uFEFF'), true);
+  assert.ok(poCsv.includes('الكمية المطلوبة'));
+});
+
+test('audit sessions track counts, compute variances, apply corrections without inflating sales, and roundtrip backup', () => {
+  const now = new Date('2026-11-20T12:00:00Z').getTime();
+  let state = createInitialInventory();
+  state = applyQuantityChange(state, 'minus', '1.00', '0.25', '5', now).nextData;
+  state = applyQuantityChange(state, 'minus', '1.25', '0.50', '2', now).nextData;
+
+  const started = createAuditSession(state, 'minus', now + 1000);
+  assert.equal(started.ok, true);
+  assert.ok(started.session);
+  const auditId = started.session!.id;
+  state = started.nextData;
+
+  // Reject invalid non-integer count
+  const badCount = setAuditCellCount(state, auditId, '1.00', '0.25', 'abc', now + 2000);
+  assert.equal(badCount.ok, false);
+
+  // Set physical counts: 1.00|0.25 -> 3 (shortage -2), 1.25|0.50 -> 2 (matched), 1.50|0.25 -> 4 (surplus +4)
+  state = setAuditCellCount(state, auditId, '1.00', '0.25', '٣', now + 2000).nextData;
+  state = setAuditCellCount(state, auditId, '1.25', '0.50', '2', now + 3000).nextData;
+  state = setAuditCellCount(state, auditId, '1.50', '0.25', '4', now + 4000).nextData;
+
+  const activeAudit = state.audits![0];
+  const variances = computeAuditVariances(state, activeAudit);
+  assert.equal(variances.countedCount, 3);
+  assert.equal(variances.matchedCount, 1);
+  assert.equal(variances.shortageCount, 1);
+  assert.equal(variances.surplusCount, 1);
+  assert.equal(variances.variancesCount, 2);
+
+  // Finalize & apply variances as correction
+  const finalized = finalizeAndApplyAudit(state, auditId, true, now + 5000);
+  assert.equal(finalized.ok, true);
+  assert.equal(finalized.session?.status, 'completed');
+  assert.equal(finalized.session?.appliedToStock, true);
+  assert.equal(finalized.appliedOutcomes.length, 2);
+  state = finalized.nextData;
+
+  assert.equal(state.sheets.minus.q['1.00|0.25'], 3);
+  assert.equal(state.sheets.minus.q['1.25|0.50'], 2);
+  assert.equal(state.sheets.minus.q['1.50|0.25'], 4);
+
+  // Corrections from audit must NOT count as sales
+  const stats = computeMonthlyStats(state, '2026-11', 60, now + 6000);
+  assert.equal(stats.totalSoldUnits, 0);
+
+  // Backup roundtrip preserves completed audit sessions
+  const restored = parseLegacyOrCurrentBackup(serializeBackup(state));
+  assert.equal(restored.audits?.length, 1);
+  assert.equal(restored.audits?.[0].status, 'completed');
+  assert.equal(restored.audits?.[0].appliedToStock, true);
+});
+

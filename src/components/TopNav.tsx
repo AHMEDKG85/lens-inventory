@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   BarChart3,
+  ClipboardCheck,
   Cloud,
   CloudOff,
   Glasses,
@@ -28,7 +29,8 @@ interface TopNavProps {
   user: User | null;
   syncStatus: SyncStatus;
   isOnline: boolean;
-  pendingChangesCount: number;
+  pendingChangesCount?: number;
+  activeAuditCount?: number;
 }
 
 export function TopNav({
@@ -43,18 +45,20 @@ export function TopNav({
   user,
   syncStatus,
   isOnline,
-  pendingChangesCount,
+  pendingChangesCount = 0,
+  activeAuditCount = 0,
 }: TopNavProps) {
   const staticItems: Array<{ id: TabId; label: string; icon?: typeof Search; count?: number }> = [
     { id: 'fin', label: 'الخلصانة', icon: PackageX, count: finishedCount },
     { id: 'search', label: 'بحث', icon: Search },
     { id: 'stats', label: 'الإحصائيات', icon: BarChart3 },
+    { id: 'audit', label: 'الجرد', icon: ClipboardCheck, count: activeAuditCount },
     { id: 'qr', label: 'أكواد QR', icon: QrCode },
   ];
 
   const syncLabel = !isOnline
-    ? pendingChangesCount > 0
-      ? `أوفلاين (${pendingChangesCount})`
+    ? syncStatus === 'pending' || pendingChangesCount > 0
+      ? 'أوفلاين (تعديلات معلقة)'
       : 'أوفلاين'
     : syncStatus === 'syncing' || syncStatus === 'connecting'
       ? 'جاري المزامنة...'

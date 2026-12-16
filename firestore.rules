@@ -35,25 +35,29 @@ service cloud.firestore {
     function isValidSheetId(sheetId) {
       return isValidId(sheetId)
         && sheetId.size() <= 64
-        && !(sheetId in ['fin', 'search', 'stats', 'cloud']);
+        && !(sheetId in ['fin', 'search', 'stats', 'cloud', 'qr', 'audit']);
     }
 
+    // Note: Firestore CEL does not support arbitrary loops; validate size and boundary elements.
     function isValidSheetOrder(arr) {
       return arr is list
         && arr.size() >= 1
         && arr.size() <= 30
         && arr[0] is string
         && arr[0].size() >= 1
-        && arr[0].size() <= 64;
+        && arr[0].size() <= 64
+        && isValidSheetId(arr[0])
+        && isValidSheetId(arr[arr.size() - 1]);
     }
 
+    // Note: Firestore CEL does not support per-element loops; validate size plus boundary elements.
     function isValidAxisList(arr) {
       return arr is list
         && arr.size() >= 1
         && arr.size() <= 100
-        && arr[0] is string
-        && arr[0].size() >= 1
-        && arr[0].size() <= 20;
+        && isValidPowerStr(arr[0])
+        && isValidPowerStr(arr[arr.size() - 1])
+        && (arr.size() < 2 || isValidPowerStr(arr[1]));
     }
 
     function isValidPowerStr(s) {
@@ -64,13 +68,17 @@ service cloud.firestore {
       return (ms is int || ms is float) && ms >= 0 && ms <= 9999999999999;
     }
 
+    function isValidMonthId(monthId) {
+      return monthId is string && monthId.matches('^[0-9]{4}-[0-9]{2}$');
+    }
+
     function isValidLowThresholds(t) {
       return t is map
         && t.size() >= 1
         && t.size() <= 30
         && (!('minus' in t) || (t.minus is int && t.minus >= 1 && t.minus <= 1000))
         && (!('plus' in t) || (t.plus is int && t.plus >= 1 && t.plus <= 1000))
-        && (!('mix' in t) || (t.mix is int && t.mix >= 1 && t.mix <= 1000));
+        && (!('mix' in t) || (t.mix is int && t.mix <= 1000 && t.mix >= 1));
     }
 
     // Entity Validation Blueprints
@@ -118,7 +126,7 @@ service cloud.firestore {
 
     function isValidSaleRecord(data, inventoryId) {
       return data.keys().hasAll(['ownerId', 'sheetId', 'sph', 'cyl', 'qty', 'recordedAtMs', 'createdAt'])
-        && data.keys().hasOnly(['ownerId', 'sheetId', 'sph', 'cyl', 'qty', 'recordedAtMs', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'sheetId', 'sph', 'cyl', 'qty', 'kind', 'recordedAtMs', 'createdAt'])
         && isValidId(data.ownerId)
         && data.ownerId == inventoryId
         && data.ownerId == request.auth.uid
@@ -126,6 +134,7 @@ service cloud.firestore {
         && isValidPowerStr(data.sph)
         && isValidPowerStr(data.cyl)
         && data.qty is int && data.qty >= 1 && data.qty <= 100000
+        && (!('kind' in data) || (data.kind is string && data.kind in ['sale', 'correction', 'damaged', 'return', 'receive']))
         && isValidEpochMs(data.recordedAtMs)
         && data.createdAt is timestamp;
     }
@@ -141,6 +150,42 @@ service cloud.firestore {
         && isValidPowerStr(data.sph)
         && isValidPowerStr(data.cyl)
         && isValidEpochMs(data.recordedAtMs)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMonthlySummary(data, inventoryId, monthId) {
+      return data.keys().hasAll(['ownerId', 'yearMonth', 'totalSoldUnits', 'distinctSoldCount', 'bySheet', 'updatedAtMs', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'yearMonth', 'totalSoldUnits', 'returnUnits', 'distinctSoldCount', 'bySheet', 'updatedAtMs', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == inventoryId
+        && data.ownerId == request.auth.uid
+        && isValidMonthId(monthId)
+        && data.yearMonth == monthId
+        && data.totalSoldUnits is int && data.totalSoldUnits >= 0 && data.totalSoldUnits <= 10000000
+        && (!('returnUnits' in data) || (data.returnUnits is int && data.returnUnits >= 0 && data.returnUnits <= 10000000))
+        && data.distinctSoldCount is int && data.distinctSoldCount >= 0 && data.distinctSoldCount <= 100000
+        && data.bySheet is map && data.bySheet.size() <= 30
+        && isValidEpochMs(data.updatedAtMs)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditSession(data, inventoryId, auditId) {
+      return data.keys().hasAll(['ownerId', 'auditId', 'sheetId', 'sheetName', 'status', 'counts', 'variancesCount', 'appliedToStock', 'startedAtMs', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'auditId', 'sheetId', 'sheetName', 'status', 'counts', 'variancesCount', 'appliedToStock', 'startedAtMs', 'completedAtMs', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == inventoryId
+        && data.ownerId == request.auth.uid
+        && isValidId(auditId)
+        && data.auditId == auditId
+        && isValidSheetId(data.sheetId)
+        && data.sheetName is string && data.sheetName.size() >= 1 && data.sheetName.size() <= 40
+        && data.status is string && data.status in ['in_progress', 'completed']
+        && data.counts is map && data.counts.size() <= 2500
+        && data.variancesCount is int && data.variancesCount >= 0 && data.variancesCount <= 2500
+        && data.appliedToStock is bool
+        && isValidEpochMs(data.startedAtMs)
+        && (!('completedAtMs' in data) || isValidEpochMs(data.completedAtMs))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -273,6 +318,57 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['sheetId', 'sph', 'cyl', 'recordedAtMs', 'updatedAt']);
         allow delete: if isValidId(inventoryId)
           && isValidId(barcodeId)
+          && isOwner(inventoryId)
+          && existing().ownerId == request.auth.uid
+          && parentInventoryOwnerNow(inventoryId);
+      }
+
+      match /monthlySummaries/{monthId} {
+        allow get: if isValidId(inventoryId) && isValidMonthId(monthId) && isOwner(inventoryId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isEmailVerified() && inventoryId == request.auth.uid && existing().ownerId == request.auth.uid;
+        allow create: if isEmailVerified()
+          && isValidId(inventoryId)
+          && isValidMonthId(monthId)
+          && isValidMonthlySummary(incoming(), inventoryId, monthId)
+          && incoming().updatedAt == request.time
+          && parentInventoryOwnerAfter(inventoryId);
+        allow update: if isEmailVerified()
+          && isValidId(inventoryId)
+          && isValidMonthId(monthId)
+          && isValidMonthlySummary(incoming(), inventoryId, monthId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().yearMonth == existing().yearMonth
+          && incoming().updatedAt == request.time
+          && parentInventoryOwnerNow(inventoryId);
+        allow delete: if false;
+      }
+
+      match /audits/{auditId} {
+        allow get: if isValidId(inventoryId) && isValidId(auditId) && isOwner(inventoryId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isEmailVerified() && inventoryId == request.auth.uid && existing().ownerId == request.auth.uid;
+        allow create: if isEmailVerified()
+          && isValidId(inventoryId)
+          && isValidId(auditId)
+          && isValidAuditSession(incoming(), inventoryId, auditId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentInventoryOwnerAfter(inventoryId);
+        allow update: if isEmailVerified()
+          && isValidId(inventoryId)
+          && isValidId(auditId)
+          && isValidAuditSession(incoming(), inventoryId, auditId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().auditId == existing().auditId
+          && incoming().sheetId == existing().sheetId
+          && incoming().startedAtMs == existing().startedAtMs
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && parentInventoryOwnerNow(inventoryId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'counts', 'variancesCount', 'appliedToStock', 'completedAtMs', 'updatedAt']);
+        allow delete: if isValidId(inventoryId)
+          && isValidId(auditId)
           && isOwner(inventoryId)
           && existing().ownerId == request.auth.uid
           && parentInventoryOwnerNow(inventoryId);

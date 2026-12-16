@@ -64,5 +64,21 @@ input[type="number"] {
     break-inside: avoid;
     page-break-inside: avoid;
   }
+
+  .qr-print-label-50x30 {
+    width: 50mm;
+    min-height: 30mm;
+    padding: 1.5mm !important;
+    border-radius: 2px !important;
+    box-shadow: none !important;
+  }
+
+  .qr-print-label-38x25 {
+    width: 38mm;
+    min-height: 25mm;
+    padding: 1mm !important;
+    border-radius: 2px !important;
+    box-shadow: none !important;
+  }
 }
 

@@ -2,7 +2,7 @@ export type CoreSheetId = 'minus' | 'plus' | 'mix';
 
 export type SheetId = string;
 
-export type ReservedTabId = 'fin' | 'search' | 'stats' | 'cloud' | 'qr';
+export type ReservedTabId = 'fin' | 'search' | 'stats' | 'cloud' | 'qr' | 'audit';
 
 export type TabId = SheetId | ReservedTabId;
 
@@ -23,6 +23,8 @@ export interface FinishedLens {
   t: number;
 }
 
+export type MovementKind = 'sale' | 'correction' | 'damaged' | 'return' | 'receive';
+
 export interface SaleRecord {
   id?: string;
   t: number;
@@ -30,6 +32,7 @@ export interface SaleRecord {
   r: string;
   c: string;
   n: number;
+  kind?: MovementKind;
 }
 
 export interface BarcodeMapping {
@@ -41,6 +44,29 @@ export interface BarcodeMapping {
   t: number;
 }
 
+export interface MonthlySummary {
+  yearMonth: string;
+  totalSoldUnits: number;
+  returnUnits?: number;
+  distinctSoldCount: number;
+  bySheet: Record<SheetId, number>;
+  updatedAtMs: number;
+}
+
+export type AuditStatus = 'in_progress' | 'completed';
+
+export interface AuditSession {
+  id: string;
+  sheetId: SheetId;
+  sheetName: string;
+  status: AuditStatus;
+  counts: Record<string, number>;
+  variancesCount: number;
+  appliedToStock: boolean;
+  startedAtMs: number;
+  completedAtMs?: number;
+}
+
 export interface InventoryData {
   sheets: Record<SheetId, LensSheet>;
   sheetOrder: SheetId[];
@@ -49,6 +75,8 @@ export interface InventoryData {
   saleMode: boolean;
   lowThresholds: LowThresholds;
   barcodes: Record<string, BarcodeMapping>;
+  monthlySummaries?: Record<string, MonthlySummary>;
+  audits?: AuditSession[];
   _t?: number;
 }
 
@@ -116,6 +144,7 @@ export interface LowStockAlertItem {
   qty: number;
   threshold: number;
   severity: 'critical' | 'warning';
+  coverageDays?: number | null;
 }
 
 export interface MonthlyFastItem {
@@ -123,12 +152,15 @@ export interface MonthlyFastItem {
   sph: string;
   cyl: string;
   sold: number;
+  coverageDays?: number | null;
 }
 
 export interface MonthlySlowItem {
   sheetId: SheetId;
   sph: string;
   cyl: string;
+  qty: number;
+  lastSaleAt: number | null;
   sold: number;
 }
 
@@ -137,6 +169,8 @@ export interface MonthlyStatsResult {
   slowMoving: MonthlySlowItem[];
   totalSoldUnits: number;
   distinctSoldCount: number;
+  slowDays: number;
+  fromSummary?: boolean;
 }
 
 export interface DailySalesPoint {

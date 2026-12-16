@@ -3,11 +3,15 @@ import {
   AlertOctagon,
   AlertTriangle,
   ArrowUpRight,
+  Check,
   CheckCircle2,
+  Copy,
   EyeOff,
+  FileSpreadsheet,
   FileText,
   PackageCheck,
   Printer,
+  ShoppingCart,
   SlidersHorizontal,
 } from 'lucide-react';
 import type {
@@ -20,9 +24,15 @@ import type {
   SheetId,
 } from '../types/inventory';
 import {
+  buildFinishedCsv,
+  buildPurchaseOrderCsv,
+  buildPurchaseOrderRows,
+  buildStockCsv,
   computeDetailedInventoryReport,
   DEFAULT_SHEET_THRESHOLD,
+  downloadCsvFile,
   formatLensName,
+  formatPurchaseOrderWhatsappText,
   getOrderedSheetIds,
   groupFinishedLensesBySheet,
 } from '../utils/inventoryLogic';
@@ -69,6 +79,9 @@ export function FinishedLensesView({
   const [printedAt, setPrintedAt] = useState<string>(() =>
     new Date().toLocaleString('ar-EG', { dateStyle: 'medium', timeStyle: 'short' }),
   );
+  const [includeFinishedInPo, setIncludeFinishedInPo] = useState(true);
+  const [poOverrides, setPoOverrides] = useState<Record<string, number>>({});
+  const [poCopied, setPoCopied] = useState(false);
 
   useEffect(() => {
     const next: Record<SheetId, string> = {};
@@ -83,6 +96,26 @@ export function FinishedLensesView({
     () => groupFinishedLensesBySheet(finished, sheets, data.sheetOrder),
     [finished, sheets, data.sheetOrder],
   );
+  const poRows = useMemo(() => {
+    const base = buildPurchaseOrderRows(data, lowAlerts, includeFinishedInPo);
+    return base.map((row) => ({
+      ...row,
+      suggestedQty:
+        row.key in poOverrides ? Math.max(0, poOverrides[row.key]) : row.suggestedQty,
+    }));
+  }, [data, lowAlerts, includeFinishedInPo, poOverrides]);
+
+  const handleCopyWhatsappPo = async () => {
+    const text = formatPurchaseOrderWhatsappText(poRows);
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setPoCopied(true);
+      window.setTimeout(() => setPoCopied(false), 2500);
+    } catch {
+      // Fallback ignored in restricted clipboard contexts
+    }
+  };
 
   const keyOf = (s: SheetId, r: string, c: string) => `${s}|${r}|${c}`;
 
@@ -198,6 +231,19 @@ export function FinishedLensesView({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  downloadCsvFile(
+                    `lens-stock-${new Date().toISOString().slice(0, 10)}.csv`,
+                    buildStockCsv(data),
+                  )
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs sm:text-sm font-medium bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700 hover:border-emerald-500 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                <FileSpreadsheet className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+                <span>تصدير المخزون CSV</span>
+              </button>
               <button
                 type="button"
                 onClick={() => triggerPrint('detailed')}
@@ -371,6 +417,11 @@ export function FinishedLensesView({
                             style={{ width: `${pct}%` }}
                           />
                         </div>
+                        {alert.coverageDays !== null && alert.coverageDays !== undefined && (
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                            تغطية: ~{alert.coverageDays} يوم
+                          </span>
+                        )}
                       </div>
 
                       <div className="flex flex-wrap items-center justify-between gap-2 md:contents">
@@ -435,15 +486,126 @@ export function FinishedLensesView({
         )}
       </section>
 
+      {/* Purchase Order Builder */}
+      {poRows.length > 0 && (
+        <section className="space-y-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5" aria-labelledby="po-heading">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
+            <div className="space-y-1">
+              <h2 id="po-heading" className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <ShoppingCart className="w-4 h-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
+                <span>قائمة طلب الشراء المقترحة ({poRows.length})</span>
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                يمكنك تعديل الكميات المطلوبة ثم نسخ القائمة للواتساب أو تصديرها كملف CSV للمورّد.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={includeFinishedInPo}
+                  onChange={(e) => setIncludeFinishedInPo(e.target.checked)}
+                  className="w-3.5 h-3.5 rounded border-slate-300 text-blue-600"
+                />
+                <span>تضمين الخلصانة</span>
+              </label>
+
+              <button
+                type="button"
+                onClick={() => void handleCopyWhatsappPo()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg transition-colors whitespace-nowrap"
+              >
+                {poCopied ? <Check className="w-3.5 h-3.5" aria-hidden="true" /> : <Copy className="w-3.5 h-3.5" aria-hidden="true" />}
+                <span>{poCopied ? 'تم النسخ للواتساب' : 'نسخ لواتساب'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  downloadCsvFile(
+                    `purchase-order-${new Date().toISOString().slice(0, 10)}.csv`,
+                    buildPurchaseOrderCsv(poRows),
+                  )
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 rounded-lg transition-colors whitespace-nowrap"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                <span>تصدير CSV</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-right border-collapse text-xs sm:text-sm">
+              <thead>
+                <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300">
+                  <th scope="col" className="px-3 py-2">العدسة</th>
+                  <th scope="col" className="px-3 py-2">الحالي / الحد</th>
+                  <th scope="col" className="px-3 py-2">التغطية</th>
+                  <th scope="col" className="px-3 py-2">الكمية المطلوبة</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                {poRows.map((row) => (
+                  <tr key={`po-${row.key}`}>
+                    <td className="px-3 py-2 font-mono text-right" dir="ltr">
+                      {formatLensName(row.sheetName, row.sph, row.cyl)}
+                    </td>
+                    <td className="px-3 py-2 font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                      {row.currentQty} / {row.threshold}
+                    </td>
+                    <td className="px-3 py-2 text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                      {row.coverageDays === null ? '—' : row.coverageDays === 0 ? 'نفذت' : `~${row.coverageDays} ي`}
+                    </td>
+                    <td className="px-3 py-2">
+                      <input
+                        type="number"
+                        min={0}
+                        max={10000}
+                        aria-label={`الكمية المطلوبة لـ ${row.sheetName} ${row.sph} ${row.cyl}`}
+                        value={row.suggestedQty}
+                        onChange={(e) => {
+                          const n = Math.max(0, Math.floor(Number(e.target.value) || 0));
+                          setPoOverrides((prev) => ({ ...prev, [row.key]: n }));
+                        }}
+                        className="w-20 px-2 py-1 text-sm font-mono tabular-nums text-center bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:border-blue-500"
+                      />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
       {/* Finished (Out of Stock) Lenses List */}
       <section className="space-y-4" aria-labelledby="finished-lenses-heading">
-        <div className="space-y-1 pb-2 border-b border-slate-200 dark:border-slate-800">
-          <h2 id="finished-lenses-heading" className="text-lg font-bold text-slate-900 dark:text-slate-100">
-            العدسات الخلصانة ({finished.length})
-          </h2>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
-            اكتب الكمية الواصلة واضغط &quot;وصلت&quot; لإعادتها إلى مكانها في الجدول تلقائيًا.
-          </p>
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-800">
+          <div className="space-y-1">
+            <h2 id="finished-lenses-heading" className="text-lg font-bold text-slate-900 dark:text-slate-100">
+              العدسات الخلصانة ({finished.length})
+            </h2>
+            <p className="text-sm text-slate-500 dark:text-slate-400">
+              اكتب الكمية الواصلة واضغط &quot;وصلت&quot; لإعادتها إلى مكانها في الجدول تلقائيًا.
+            </p>
+          </div>
+          {finished.length > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                downloadCsvFile(
+                  `finished-lenses-${new Date().toISOString().slice(0, 10)}.csv`,
+                  buildFinishedCsv(data),
+                )
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs sm:text-sm font-medium bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:border-emerald-500 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <FileSpreadsheet className="w-4 h-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+              <span>تصدير الخلصانة CSV</span>
+            </button>
+          )}
         </div>
 
         {finished.length === 0 ? (

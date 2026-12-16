@@ -14,7 +14,7 @@ import {
 import type { User } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 import type { AuthErrorDetails, SyncStatus } from '../types/inventory';
-import { formatFirebaseAuthError, type PendingSyncState } from '../utils/inventoryLogic';
+import { formatFirebaseAuthError } from '../utils/inventoryLogic';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface CloudSyncViewProps {
@@ -22,7 +22,6 @@ interface CloudSyncViewProps {
   syncStatus: SyncStatus;
   syncError: string;
   isOnline: boolean;
-  pendingSync: PendingSyncState;
   initialAuthError?: AuthErrorDetails | null;
   onGoogleSignIn: () => Promise<void>;
   onGoogleRedirectSignIn: () => Promise<void>;
@@ -37,7 +36,6 @@ export function CloudSyncView({
   syncStatus,
   syncError,
   isOnline,
-  pendingSync,
   initialAuthError,
   onGoogleSignIn,
   onGoogleRedirectSignIn,
@@ -54,6 +52,7 @@ export function CloudSyncView({
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [copiedDomain, setCopiedDomain] = useState(false);
+  const [pendingRestoreFile, setPendingRestoreFile] = useState<File | null>(null);
   const [offlineReady, setOfflineReady] = useState(() => {
     if (typeof window === 'undefined') return false;
     return Boolean(window.__PWA_OFFLINE_READY__ || navigator.serviceWorker?.controller);
@@ -154,14 +153,22 @@ export function CloudSyncView({
     }
   };
 
-  const handleFileChange = async (file: File | undefined) => {
+  const handleFileSelected = (file: File | undefined) => {
     if (!file) return;
+    setFeedback(null);
+    setPendingRestoreFile(file);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!pendingRestoreFile) return;
+    const file = pendingRestoreFile;
+    setPendingRestoreFile(null);
     setBusy(true);
     setFeedback(null);
     const res = await onImportBackup(file);
     setFeedback({ type: res.ok ? 'ok' : 'err', text: res.message });
     setBusy(false);
-    if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
   return (
@@ -206,14 +213,14 @@ export function CloudSyncView({
               }`}
             >
               {!isOnline
-                ? pendingSync.pending
-                  ? `بانتظار الإنترنت (${pendingSync.changesCount} تعديل)`
+                ? syncStatus === 'pending'
+                  ? 'تعديلات محفوظة محليًا بانتظار الإنترنت'
                   : 'يعمل أوفلاين'
                 : syncStatus === 'syncing' || syncStatus === 'connecting'
                   ? 'جاري المزامنة...'
                   : syncStatus === 'pending'
-                    ? 'جاري مزامنة الأوفلاين...'
-                    : 'مفعّل'}
+                    ? 'بانتظار المزامنة مع الخادم...'
+                    : 'متزامن لحظيًا'}
             </span>
           )}
         </div>
@@ -425,9 +432,44 @@ export function CloudSyncView({
             type="file"
             accept=".json,application/json"
             hidden
-            onChange={(e) => void handleFileChange(e.target.files?.[0])}
+            onChange={(e) => handleFileSelected(e.target.files?.[0])}
           />
         </div>
+
+        {pendingRestoreFile && (
+          <div
+            role="alertdialog"
+            aria-labelledby="restore-confirm-title"
+            className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 space-y-3"
+          >
+            <p id="restore-confirm-title" className="text-sm font-medium text-amber-950 dark:text-amber-200">
+              استرجاع الملف{' '}
+              <strong dir="ltr" className="font-mono">
+                {pendingRestoreFile.name}
+              </strong>{' '}
+              سيستبدل بيانات المخزن الحالية{' '}
+              {user ? 'وسيستبدل البيانات المحفوظة على السحابة بالكامل' : 'على هذا الجهاز'}. هل تريد المتابعة؟
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleConfirmRestore()}
+                className="px-3.5 py-1.5 text-sm font-medium bg-amber-600 hover:bg-amber-700 text-white rounded-lg transition-colors disabled:opacity-60"
+              >
+                تأكيد الاسترجاع والاستبدال
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setPendingRestoreFile(null)}
+                className="px-3 py-1.5 text-sm font-medium bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg transition-colors"
+              >
+                إلغاء
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </section>
   );

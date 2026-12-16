@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Flame, Snail, Trash2, TrendingUp } from 'lucide-react';
+import { FileSpreadsheet, Flame, Snail, Trash2, TrendingUp } from 'lucide-react';
 import {
   Area,
   AreaChart,
@@ -11,8 +11,10 @@ import {
 } from 'recharts';
 import type { DailySalesPoint, InventoryData } from '../types/inventory';
 import {
+  buildSalesCsv,
   computeLast30DaysSalesTrend,
   computeMonthlyStats,
+  downloadCsvFile,
   formatLensName,
   getOrderedSheetIds,
   toLocalYearMonth,
@@ -63,11 +65,28 @@ function SalesTrendTooltip({ active, payload, data }: ChartTooltipProps) {
   );
 }
 
+function formatLastSaleDate(lastSaleAt: number | null): string {
+  if (!lastSaleAt) return 'لم تُبَع من قبل';
+  try {
+    return new Date(lastSaleAt).toLocaleDateString('ar-EG', {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+    });
+  } catch {
+    return new Date(lastSaleAt).toISOString().slice(0, 10);
+  }
+}
+
 export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) {
   const [month, setMonth] = useState(() => toLocalYearMonth(Date.now()));
+  const [slowDays, setSlowDays] = useState<number>(60);
   const [confirmClear, setConfirmClear] = useState(false);
 
-  const stats = useMemo(() => computeMonthlyStats(data, month), [data, month]);
+  const stats = useMemo(
+    () => computeMonthlyStats(data, month, slowDays),
+    [data, month, slowDays],
+  );
   const salesTrend = useMemo(() => computeLast30DaysSalesTrend(data.sales), [data.sales]);
 
   return (
@@ -93,11 +112,19 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
             </span>
             <span aria-hidden="true">·</span>
             <span>
-              مقاسات لم تُبع:{' '}
+              راكدة ({stats.slowDays} يومًا):{' '}
               <strong className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
                 {stats.slowMoving.length}
               </strong>
             </span>
+            {stats.fromSummary && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-amber-700 dark:text-amber-300">
+                  ملخص شهري محفوظ
+                </span>
+              </>
+            )}
           </div>
         </div>
 
@@ -113,6 +140,31 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
             onChange={(e) => setMonth(e.target.value)}
             className="px-3 py-1.5 text-sm font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-500"
           />
+
+          <label htmlFor="stats-slow-days" className="text-sm text-slate-600 dark:text-slate-300">
+            فترة الركود:
+          </label>
+          <select
+            id="stats-slow-days"
+            value={slowDays}
+            onChange={(e) => setSlowDays(Number(e.target.value))}
+            className="px-2.5 py-1.5 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:border-blue-500"
+          >
+            <option value={30}>30 يومًا</option>
+            <option value={60}>60 يومًا</option>
+            <option value={90}>90 يومًا</option>
+          </select>
+
+          {data.sales.length > 0 && (
+            <button
+              type="button"
+              onClick={() => downloadCsvFile(`sales-${month}.csv`, buildSalesCsv(data, { yearMonth: month }))}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs sm:text-sm font-medium bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:border-blue-500 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <FileSpreadsheet className="w-4 h-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+              <span>تصدير المبيعات CSV</span>
+            </button>
+          )}
 
           {data.sales.length > 0 && !confirmClear && (
             <button
@@ -134,7 +186,7 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
           className="flex flex-wrap items-center justify-between gap-3 p-4 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-xl"
         >
           <p id="clear-sales-title" className="text-sm font-medium text-red-900 dark:text-red-200">
-            هل تريد مسح سجل المبيعات بالكامل نهائيًا؟ لا يمكن التراجع عن هذا الإجراء.
+            هل تريد مسح سجل المبيعات الحالي؟ ستُحفظ الملخصات الشهرية قبل المسح.
           </p>
           <div className="flex items-center gap-2">
             <button
@@ -270,13 +322,16 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
                 <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300">
                   <th scope="col" className="px-4 py-2.5">العدسة</th>
                   <th scope="col" className="px-4 py-2.5">الكمية المباعة</th>
+                  <th scope="col" className="px-4 py-2.5">التغطية المتوقعة</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {stats.fastMoving.length === 0 ? (
                   <tr>
-                    <td colSpan={2} className="px-4 py-6 text-center text-slate-500 dark:text-slate-400">
-                      لا توجد مبيعات مسجلة في هذا الشهر.
+                    <td colSpan={3} className="px-4 py-6 text-center text-slate-500 dark:text-slate-400">
+                      {stats.fromSummary
+                        ? 'يتوفر إجمالي الشهر فقط من الملخص المحفوظ دون تفصيل المقاسات.'
+                        : 'لا توجد مبيعات مسجلة في هذا الشهر.'}
                     </td>
                   </tr>
                 ) : (
@@ -290,6 +345,17 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
                       <td className="px-4 py-2.5 font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-400">
                         {item.sold}
                       </td>
+                      <td className="px-4 py-2.5 text-xs whitespace-nowrap">
+                        {item.coverageDays === null || item.coverageDays === undefined ? (
+                          <span className="text-slate-400">—</span>
+                        ) : item.coverageDays === 0 ? (
+                          <span className="font-semibold text-red-600 dark:text-red-400">نفذت</span>
+                        ) : (
+                          <span className="font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                            ~{item.coverageDays} يوم
+                          </span>
+                        )}
+                      </td>
                     </tr>
                   ))
                 )}
@@ -300,25 +366,28 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
 
         {/* Slow Moving */}
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center gap-2">
-            <Snail className="w-4 h-4 text-slate-500 dark:text-slate-400" aria-hidden="true" />
-            <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-              الأقل مبيعًا خلال الشهر
-            </h2>
+          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Snail className="w-4 h-4 text-slate-500 dark:text-slate-400" aria-hidden="true" />
+              <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                الأبطأ مبيعًا (مخزون بلا حركة بيع منذ {stats.slowDays} يومًا)
+              </h2>
+            </div>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-right border-collapse text-sm">
               <thead>
                 <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300">
                   <th scope="col" className="px-4 py-2.5">العدسة</th>
-                  <th scope="col" className="px-4 py-2.5">الكمية المباعة</th>
+                  <th scope="col" className="px-4 py-2.5">الكمية الحالية</th>
+                  <th scope="col" className="px-4 py-2.5">آخر بيع</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {stats.slowMoving.length === 0 ? (
                   <tr>
-                    <td colSpan={2} className="px-4 py-6 text-center text-slate-500 dark:text-slate-400">
-                      لا توجد مبيعات كافية للمقارنة في هذا الشهر.
+                    <td colSpan={3} className="px-4 py-6 text-center text-slate-500 dark:text-slate-400">
+                      كل المقاسات المتوفرة بالمخزن شهدت حركة بيع خلال آخر {stats.slowDays} يومًا.
                     </td>
                   </tr>
                 ) : (
@@ -329,8 +398,11 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
                           {formatLensName(data.sheets[item.sheetId]?.name || item.sheetId, item.sph, item.cyl)}
                         </div>
                       </td>
-                      <td className="px-4 py-2.5 font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                        {item.sold}
+                      <td className="px-4 py-2.5 font-mono tabular-nums font-semibold text-slate-700 dark:text-slate-300">
+                        {item.qty}
+                      </td>
+                      <td className="px-4 py-2.5 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {formatLastSaleDate(item.lastSaleAt)}
                       </td>
                     </tr>
                   ))
@@ -342,7 +414,7 @@ export function MonthlyStatsView({ data, onClearSales }: MonthlyStatsViewProps) 
       </div>
 
       <p className="text-xs text-slate-500 dark:text-slate-400">
-        تُحسب الأكثر والأقل مبيعًا من حركات البيع المسجلة خلال الشهر المحدد. إضافة المخزون لا تُسجّل كمبيعات.
+        تُحسب المبيعات من حركات البيع والمرتجعات المسجلة، وتُستثنى تعديلات الجرد والتلف والاستلام من إحصائيات البيع.
       </p>
     </section>
   );

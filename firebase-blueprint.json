@@ -39,7 +39,7 @@
     },
     "LensSheet": {
       "title": "LensSheet",
-      "description": "A prescription matrix sheet (minus, plus, or mix) containing SPH rows, CYL columns, and stock quantities.",
+      "description": "A prescription matrix sheet (minus, plus, mix, or custom) containing SPH rows, CYL columns, and stock quantities.",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -72,7 +72,7 @@
         },
         "quantities": {
           "type": "object",
-          "description": "Native map of 'SPH|CYL' coordinates to integer stock quantities."
+          "description": "Native map of 'SPH|CYL' coordinates to integer stock quantities (max 2500)."
         },
         "createdAt": {
           "type": "string",
@@ -132,7 +132,7 @@
     },
     "SaleRecord": {
       "title": "SaleRecord",
-      "description": "Individual lens sale event logged when stock decreases in sale mode.",
+      "description": "Stock movement event (sale, correction, damaged, return, or receive).",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -163,16 +163,21 @@
         },
         "qty": {
           "type": "integer",
-          "description": "Positive integer number of lenses sold."
+          "description": "Positive integer number of lenses moved."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["sale", "correction", "damaged", "return", "receive"],
+          "description": "Type of stock movement."
         },
         "recordedAtMs": {
           "type": "number",
-          "description": "Epoch milliseconds when sale occurred."
+          "description": "Epoch milliseconds when movement occurred."
         },
         "createdAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Server timestamp when sale record was persisted."
+          "description": "Server timestamp when record was persisted."
         }
       },
       "required": ["ownerId", "sheetId", "sph", "cyl", "qty", "recordedAtMs", "createdAt"]
@@ -230,38 +235,105 @@
         }
       },
       "required": ["ownerId", "code", "sheetId", "sph", "cyl", "recordedAtMs", "createdAt", "updatedAt"]
+    },
+    "MonthlySummary": {
+      "title": "MonthlySummary",
+      "description": "Aggregated monthly sales snapshot used when archiving or reading months outside the 90-day live window.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "yearMonth": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}$"
+        },
+        "totalSoldUnits": { "type": "integer" },
+        "returnUnits": { "type": "integer" },
+        "distinctSoldCount": { "type": "integer" },
+        "bySheet": { "type": "object" },
+        "updatedAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "yearMonth", "totalSoldUnits", "distinctSoldCount", "bySheet", "updatedAtMs", "updatedAt"]
+    },
+    "AuditSession": {
+      "title": "AuditSession",
+      "description": "Physical stocktake / inventory audit session for a sheet.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "auditId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sheetId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sheetName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "status": {
+          "type": "string",
+          "enum": ["in_progress", "completed"]
+        },
+        "counts": {
+          "type": "object",
+          "description": "Map of 'SPH|CYL' keys to physically counted quantities."
+        },
+        "variancesCount": { "type": "integer" },
+        "appliedToStock": { "type": "boolean" },
+        "startedAtMs": { "type": "number" },
+        "completedAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "auditId", "sheetId", "sheetName", "status", "counts", "variancesCount", "appliedToStock", "startedAtMs", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
     "/inventories/{inventoryId}": {
-      "schema": {
-        "$ref": "#/entities/Inventory"
-      },
+      "schema": { "$ref": "#/entities/Inventory" },
       "description": "Root inventory workspace keyed by owner UID."
     },
     "/inventories/{inventoryId}/sheets/{sheetId}": {
-      "schema": {
-        "$ref": "#/entities/LensSheet"
-      },
-      "description": "Prescription matrix sheets (core and user-created custom sheets) belonging to an inventory workspace."
+      "schema": { "$ref": "#/entities/LensSheet" },
+      "description": "Prescription matrix sheets (core and user-created custom sheets)."
     },
     "/inventories/{inventoryId}/finished/{itemId}": {
-      "schema": {
-        "$ref": "#/entities/FinishedLens"
-      },
+      "schema": { "$ref": "#/entities/FinishedLens" },
       "description": "Out-of-stock lens coordinates awaiting restock."
     },
     "/inventories/{inventoryId}/sales/{saleId}": {
-      "schema": {
-        "$ref": "#/entities/SaleRecord"
-      },
-      "description": "Monthly sales ledger for fast/slow moving analytics."
+      "schema": { "$ref": "#/entities/SaleRecord" },
+      "description": "Stock movement ledger for live 90-day analytics and auditability."
     },
     "/inventories/{inventoryId}/barcodes/{barcodeId}": {
-      "schema": {
-        "$ref": "#/entities/BarcodeMapping"
-      },
-      "description": "Barcode-to-lens coordinate mappings for instant camera scanning lookup."
+      "schema": { "$ref": "#/entities/BarcodeMapping" },
+      "description": "Barcode-to-lens coordinate mappings for camera scanning lookup."
+    },
+    "/inventories/{inventoryId}/monthlySummaries/{monthId}": {
+      "schema": { "$ref": "#/entities/MonthlySummary" },
+      "description": "Archived monthly sales summaries keyed by YYYY-MM."
+    },
+    "/inventories/{inventoryId}/audits/{auditId}": {
+      "schema": { "$ref": "#/entities/AuditSession" },
+      "description": "Physical stocktake audit sessions per sheet."
     }
   }
 }

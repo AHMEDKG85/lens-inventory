@@ -1,25 +1,44 @@
 import { useEffect, useRef, useState } from 'react';
-import { Minus, Pencil, Plus, Trash2 } from 'lucide-react';
-import type { AxisMode, AxisType, CellHighlight, LensSheet, SheetId } from '../types/inventory';
-import { cellKey, computeSheetSummary } from '../utils/inventoryLogic';
+import { Minus, PackagePlus, Pencil, Plus, RotateCcw, Trash2, X } from 'lucide-react';
+import type {
+  AxisMode,
+  AxisType,
+  CellHighlight,
+  LensSheet,
+  MovementKind,
+  SheetId,
+} from '../types/inventory';
+import { cellKey, computeSheetSummary, normalizeArabicDigits } from '../utils/inventoryLogic';
 
 interface MatrixCellInputProps {
   sheetName: string;
   sph: string;
   cyl: string;
+  rowIndex: number;
+  colIndex: number;
   qty: number;
   lowThreshold: number;
   isHighlighted: boolean;
-  onCommit: (sph: string, cyl: string, value: string) => void;
+  registerInputRef: (rowIndex: number, colIndex: number, el: HTMLInputElement | null) => void;
+  onNavigate: (rowIndex: number, colIndex: number, dRow: number, dCol: number) => void;
+  onClearError: () => void;
+  onFocusCell?: (sph: string, cyl: string) => void;
+  onCommit: (sph: string, cyl: string, value: string) => boolean;
 }
 
 function MatrixCellInput({
   sheetName,
   sph,
   cyl,
+  rowIndex,
+  colIndex,
   qty,
   lowThreshold,
   isHighlighted,
+  registerInputRef,
+  onNavigate,
+  onClearError,
+  onFocusCell,
   onCommit,
 }: MatrixCellInputProps) {
   const [draft, setDraft] = useState(qty > 0 ? String(qty) : '');
@@ -42,7 +61,10 @@ function MatrixCellInput({
     setIsEditing(false);
     const currentStr = qty > 0 ? String(qty) : '';
     if (draft.trim() !== currentStr) {
-      onCommit(sph, cyl, draft);
+      const ok = onCommit(sph, cyl, draft);
+      if (!ok) {
+        setDraft(currentStr);
+      }
     }
   };
 
@@ -65,23 +87,50 @@ function MatrixCellInput({
       }`}
     >
       <input
-        type="number"
-        min={0}
+        ref={(el) => registerInputRef(rowIndex, colIndex, el)}
+        type="text"
         inputMode="numeric"
         aria-label={`${sheetName} SPH ${sph} CYL ${cyl}`}
         value={draft}
         onFocus={(e) => {
           setIsEditing(true);
+          onFocusCell?.(sph, cyl);
           e.currentTarget.select();
         }}
         onChange={(e) => setDraft(e.target.value)}
         onBlur={commit}
         onKeyDown={(e) => {
           if (e.key === 'Enter') {
-            e.currentTarget.blur();
+            e.preventDefault();
+            onNavigate(rowIndex, colIndex, 1, 0);
+          } else if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            onNavigate(rowIndex, colIndex, 1, 0);
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            onNavigate(rowIndex, colIndex, -1, 0);
+          } else if (e.key === 'ArrowRight') {
+            const input = e.currentTarget;
+            const atRightEdge =
+              (input.selectionStart === 0 && input.selectionEnd === input.value.length) ||
+              input.selectionEnd === input.value.length;
+            if (atRightEdge) {
+              e.preventDefault();
+              onNavigate(rowIndex, colIndex, 0, 1);
+            }
+          } else if (e.key === 'ArrowLeft') {
+            const input = e.currentTarget;
+            const atLeftEdge =
+              (input.selectionStart === 0 && input.selectionEnd === input.value.length) ||
+              input.selectionStart === 0;
+            if (atLeftEdge) {
+              e.preventDefault();
+              onNavigate(rowIndex, colIndex, 0, -1);
+            }
           } else if (e.key === 'Escape') {
             setDraft(qty > 0 ? String(qty) : '');
             setIsEditing(false);
+            onClearError();
             e.currentTarget.blur();
           }
         }}
@@ -99,7 +148,20 @@ interface SheetMatrixViewProps {
   lowThreshold: number;
   highlight: CellHighlight | null;
   onToggleSaleMode: (enabled: boolean) => void;
-  onQuantityChange: (sheetId: SheetId, sph: string, cyl: string, val: string) => void;
+  onQuantityChange: (
+    sheetId: SheetId,
+    sph: string,
+    cyl: string,
+    val: string,
+    movementKind?: MovementKind,
+  ) => { ok: boolean; error?: string };
+  onReceiveOrReturn: (
+    sheetId: SheetId,
+    sph: string,
+    cyl: string,
+    deltaStr: string,
+    kind: 'receive' | 'return',
+  ) => { ok: boolean; error?: string };
   onAddAxis: (sheetId: SheetId, axisType: AxisType, val: string) => { ok: boolean; error?: string };
   onRemoveAxis: (sheetId: SheetId, axisType: AxisType, val: string) => { ok: boolean; error?: string };
   onRenameSheet: (sheetId: SheetId, newName: string) => { ok: boolean; error?: string };
@@ -115,6 +177,7 @@ export function SheetMatrixView({
   highlight,
   onToggleSaleMode,
   onQuantityChange,
+  onReceiveOrReturn,
   onAddAxis,
   onRemoveAxis,
   onRenameSheet,
@@ -128,9 +191,40 @@ export function SheetMatrixView({
   } | null>(null);
   const [renameEditor, setRenameEditor] = useState<{ value: string; error: string } | null>(null);
   const [confirmDeleteSheet, setConfirmDeleteSheet] = useState(false);
+  const [cellError, setCellError] = useState<string>('');
+  const [pendingDecrease, setPendingDecrease] = useState<{
+    sph: string;
+    cyl: string;
+    oldQty: number;
+    newVal: string;
+    newQty: number;
+  } | null>(null);
+  const [receivePanelOpen, setReceivePanelOpen] = useState(false);
+  const [receiveSph, setReceiveSph] = useState(() => sheet.rows[0] || 'plano');
+  const [receiveCyl, setReceiveCyl] = useState(() => sheet.cols[0] || 'plano');
+  const [receiveQty, setReceiveQty] = useState('');
+  const [receiveKind, setReceiveKind] = useState<'receive' | 'return'>('receive');
+  const [receiveError, setReceiveError] = useState('');
 
   const axisInputRef = useRef<HTMLInputElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const cellInputsRef = useRef(new Map<string, HTMLInputElement>());
+
+  const registerCellInput = (rowIndex: number, colIndex: number, el: HTMLInputElement | null) => {
+    const key = `${rowIndex}:${colIndex}`;
+    if (el) cellInputsRef.current.set(key, el);
+    else cellInputsRef.current.delete(key);
+  };
+
+  const handleCellNavigate = (rowIndex: number, colIndex: number, dRow: number, dCol: number) => {
+    const nextRow = Math.max(0, Math.min(sheet.rows.length - 1, rowIndex + dRow));
+    const nextCol = Math.max(0, Math.min(sheet.cols.length - 1, colIndex + dCol));
+    if (nextRow === rowIndex && nextCol === colIndex) {
+      cellInputsRef.current.get(`${rowIndex}:${colIndex}`)?.blur();
+      return;
+    }
+    cellInputsRef.current.get(`${nextRow}:${nextCol}`)?.focus();
+  };
 
   const summary = computeSheetSummary(sheet, lowThreshold);
 
@@ -138,19 +232,27 @@ export function SheetMatrixView({
     setAxisEditor(null);
     setRenameEditor(null);
     setConfirmDeleteSheet(false);
-  }, [sheetId]);
+    setCellError('');
+    setPendingDecrease(null);
+    setReceiveSph(sheet.rows[0] || 'plano');
+    setReceiveCyl(sheet.cols[0] || 'plano');
+    setReceiveError('');
+  }, [sheetId, sheet.rows, sheet.cols]);
+
+  const axisEditorKey = axisEditor ? `${axisEditor.type}:${axisEditor.mode}` : '';
+  const isRenameOpen = Boolean(renameEditor);
 
   useEffect(() => {
-    if (axisEditor) {
+    if (axisEditorKey) {
       axisInputRef.current?.focus();
     }
-  }, [axisEditor?.type, axisEditor?.mode]);
+  }, [axisEditorKey]);
 
   useEffect(() => {
-    if (renameEditor) {
+    if (isRenameOpen) {
       renameInputRef.current?.focus();
     }
-  }, [Boolean(renameEditor)]);
+  }, [isRenameOpen]);
 
   const openEditor = (type: AxisType, mode: AxisMode) => {
     setAxisEditor({ type, mode, value: '', error: '' });
@@ -178,6 +280,60 @@ export function SheetMatrixView({
       return;
     }
     setRenameEditor(null);
+  };
+
+  const handleCellCommit = (sph: string, cyl: string, rawVal: string): boolean => {
+    setCellError('');
+    const normalized = normalizeArabicDigits(rawVal).trim();
+    const oldQty = sheet.q[cellKey(sph, cyl)] || 0;
+
+    if (normalized !== '' && !/^\d+$/.test(normalized)) {
+      const res = onQuantityChange(sheetId, sph, cyl, rawVal);
+      if (!res.ok) {
+        setCellError(res.error || 'اكتب رقمًا صحيحًا (٠ أو أكبر)');
+      }
+      return false;
+    }
+
+    if (normalized !== '' && saleMode) {
+      const nextQty = Number(normalized);
+      if (Number.isSafeInteger(nextQty) && nextQty < oldQty) {
+        setPendingDecrease({ sph, cyl, oldQty, newVal: normalized, newQty: nextQty });
+        return true;
+      }
+    }
+
+    const res = onQuantityChange(sheetId, sph, cyl, rawVal);
+    if (!res.ok) {
+      setCellError(res.error || 'تعذر حفظ الكمية');
+      return false;
+    }
+    return true;
+  };
+
+  const confirmDecreaseKind = (kind: 'sale' | 'correction' | 'damaged') => {
+    if (!pendingDecrease) return;
+    const res = onQuantityChange(
+      sheetId,
+      pendingDecrease.sph,
+      pendingDecrease.cyl,
+      pendingDecrease.newVal,
+      kind,
+    );
+    if (!res.ok && res.error) {
+      setCellError(res.error);
+    }
+    setPendingDecrease(null);
+  };
+
+  const submitReceiveOrReturn = () => {
+    setReceiveError('');
+    const res = onReceiveOrReturn(sheetId, receiveSph, receiveCyl, receiveQty, receiveKind);
+    if (!res.ok) {
+      setReceiveError(res.error || 'اكتب كمية صحيحة أكبر من صفر');
+      return;
+    }
+    setReceiveQty('');
   };
 
   return (
@@ -365,6 +521,18 @@ export function SheetMatrixView({
             <Minus className="w-3.5 h-3.5 text-red-600 dark:text-red-400" aria-hidden="true" />
             <span>حذف عمود</span>
           </button>
+          <button
+            type="button"
+            onClick={() => setReceivePanelOpen((prev) => !prev)}
+            className={`inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs sm:text-sm font-medium border rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+              receivePanelOpen
+                ? 'bg-emerald-600 text-white border-emerald-600'
+                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 hover:border-emerald-500 text-emerald-700 dark:text-emerald-400'
+            }`}
+          >
+            <PackagePlus className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>استلام بضاعة (+n)</span>
+          </button>
         </div>
 
         <label className="inline-flex items-center gap-2 text-xs sm:text-sm text-slate-700 dark:text-slate-300 cursor-pointer select-none">
@@ -377,6 +545,169 @@ export function SheetMatrixView({
           <span>النقص في الكمية = بيع (الزيادة أو مسح الخانة لا تُحسب)</span>
         </label>
       </div>
+
+      {/* Inline Receive / Return (+n) Panel */}
+      {receivePanelOpen && (
+        <div className="flex flex-wrap items-end gap-2.5 p-3 bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-900/70 rounded-xl">
+          <div className="space-y-1">
+            <label htmlFor="receive-kind" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+              نوع الحركة
+            </label>
+            <select
+              id="receive-kind"
+              value={receiveKind}
+              onChange={(e) => setReceiveKind(e.target.value as 'receive' | 'return')}
+              className="px-2.5 py-1.5 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
+            >
+              <option value="receive">استلام بضاعة (+n)</option>
+              <option value="return">مرتجع عميل (+n)</option>
+            </select>
+          </div>
+          <div className="space-y-1">
+            <label htmlFor="receive-sph" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+              SPH
+            </label>
+            <select
+              id="receive-sph"
+              dir="ltr"
+              value={receiveSph}
+              onChange={(e) => setReceiveSph(e.target.value)}
+              className="px-2.5 py-1.5 text-sm font-mono bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
+            >
+              {sheet.rows.map((r) => (
+                <option key={r} value={r}>
+                  {r}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="space-y-1">
+            <label htmlFor="receive-cyl" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+              CYL
+            </label>
+            <select
+              id="receive-cyl"
+              dir="ltr"
+              value={receiveCyl}
+              onChange={(e) => setReceiveCyl(e.target.value)}
+              className="px-2.5 py-1.5 text-sm font-mono bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
+            >
+              {sheet.cols.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="space-y-1">
+            <label htmlFor="receive-qty" className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+              الكمية المضافة (الحالي: {sheet.q[cellKey(receiveSph, receiveCyl)] || 0})
+            </label>
+            <input
+              id="receive-qty"
+              type="text"
+              inputMode="numeric"
+              dir="ltr"
+              placeholder="+5"
+              value={receiveQty}
+              onChange={(e) => {
+                setReceiveQty(e.target.value);
+                if (receiveError) setReceiveError('');
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') submitReceiveOrReturn();
+              }}
+              className="w-24 px-2.5 py-1.5 text-sm font-mono bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={submitReceiveOrReturn}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-sm font-medium bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg transition-colors"
+          >
+            {receiveKind === 'return' ? <RotateCcw className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+            <span>{receiveKind === 'return' ? 'تسجيل مرتجع' : 'إضافة للمخزون'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setReceivePanelOpen(false)}
+            aria-label="إغلاق لوحة الاستلام"
+            className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+          >
+            <X className="w-4 h-4" />
+          </button>
+          {receiveError && (
+            <span role="alert" className="text-xs font-medium text-red-600 dark:text-red-400">
+              {receiveError}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Quick Decrease Movement Kind Chooser */}
+      {pendingDecrease && (
+        <div
+          role="dialog"
+          aria-label="تحديد سبب نقص الكمية"
+          className="flex flex-wrap items-center justify-between gap-2.5 p-3 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 rounded-xl"
+        >
+          <span className="text-xs sm:text-sm font-medium text-slate-900 dark:text-slate-100">
+            نقص المخزون في{' '}
+            <strong dir="ltr" className="font-mono">
+              SPH {pendingDecrease.sph} / CYL {pendingDecrease.cyl}
+            </strong>{' '}
+            (من <strong className="font-mono">{pendingDecrease.oldQty}</strong> إلى{' '}
+            <strong className="font-mono">{pendingDecrease.newQty}</strong>):
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => confirmDecreaseKind('sale')}
+              className="px-3 py-1 text-xs sm:text-sm font-semibold bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors"
+            >
+              بيع (افتراضي)
+            </button>
+            <button
+              type="button"
+              onClick={() => confirmDecreaseKind('correction')}
+              className="px-3 py-1 text-xs sm:text-sm font-medium bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors"
+            >
+              تصحيح
+            </button>
+            <button
+              type="button"
+              onClick={() => confirmDecreaseKind('damaged')}
+              className="px-3 py-1 text-xs sm:text-sm font-medium bg-amber-100 dark:bg-amber-950/70 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-800 hover:bg-amber-200/70 rounded-lg transition-colors"
+            >
+              تلف
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingDecrease(null)}
+              className="px-2.5 py-1 text-xs text-slate-600 dark:text-slate-300 hover:underline"
+            >
+              إلغاء
+            </button>
+          </div>
+        </div>
+      )}
+
+      {cellError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 px-3.5 py-2 text-xs sm:text-sm font-medium bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 text-red-700 dark:text-red-300 rounded-lg"
+        >
+          <span>{cellError}</span>
+          <button
+            type="button"
+            onClick={() => setCellError('')}
+            aria-label="إغلاق رسالة الخطأ"
+            className="p-0.5 hover:opacity-75"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Inline Axis Editor */}
       {axisEditor && (
@@ -455,7 +786,7 @@ export function SheetMatrixView({
             </tr>
           </thead>
           <tbody>
-            {sheet.rows.map((row) => (
+            {sheet.rows.map((row, rowIndex) => (
               <tr key={row}>
                 <th
                   scope="row"
@@ -463,7 +794,7 @@ export function SheetMatrixView({
                 >
                   {row}
                 </th>
-                {sheet.cols.map((col) => {
+                {sheet.cols.map((col, colIndex) => {
                   const qty = sheet.q[cellKey(row, col)] || 0;
                   const isHighlighted = Boolean(
                     highlight && highlight.s === sheetId && highlight.r === row && highlight.c === col,
@@ -474,10 +805,19 @@ export function SheetMatrixView({
                       sheetName={sheet.name}
                       sph={row}
                       cyl={col}
+                      rowIndex={rowIndex}
+                      colIndex={colIndex}
                       qty={qty}
                       lowThreshold={lowThreshold}
                       isHighlighted={isHighlighted}
-                      onCommit={(s, c, val) => onQuantityChange(sheetId, s, c, val)}
+                      registerInputRef={registerCellInput}
+                      onNavigate={handleCellNavigate}
+                      onClearError={() => setCellError('')}
+                      onFocusCell={(s, c) => {
+                        setReceiveSph(s);
+                        setReceiveCyl(c);
+                      }}
+                      onCommit={handleCellCommit}
                     />
                   );
                 })}

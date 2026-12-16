@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import {
   browserPopupRedirectResolver,
   getRedirectResult,
@@ -8,9 +8,10 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
-import { CheckCircle2, WifiOff } from 'lucide-react';
+import { AlertTriangle, Cloud, RotateCcw, WifiOff, X } from 'lucide-react';
 import { auth, googleProvider } from './firebase';
 import { AddSheetModal } from './components/AddSheetModal';
+import { AuditSessionView } from './components/AuditSessionView';
 import { CloudSyncView } from './components/CloudSyncView';
 import { FinishedLensesView } from './components/FinishedLensesView';
 import { MonthlyStatsView } from './components/MonthlyStatsView';
@@ -24,27 +25,39 @@ import {
   useOnlineStatus,
 } from './hooks/useOnlineStatus';
 import {
+  fetchCloudInventorySnapshot,
   pushLocalInventoryToCloud,
+  replaceCloudWithBackupToCloud,
   subscribeToCloudInventory,
   syncAxisMutation,
   syncBarcodeMapping,
   syncClearSales,
   syncCreateCustomSheet,
+  syncDeleteAudit,
   syncDeleteCustomSheet,
   syncDropFinished,
+  syncFinalizeAuditAndApply,
   syncLowThresholds,
   syncQuantityMutation,
   syncRemoveBarcodeMapping,
   syncRenameSheet,
   syncRestockFinished,
   syncSaleMode,
+  syncUndoMutation,
+  syncUpsertAudit,
 } from './services/cloudSync';
+import {
+  type CloudEffect,
+  createInventoryStoreState,
+  inventoryReducer,
+} from './state/inventoryReducer';
 import type {
   AuthErrorDetails,
   AxisType,
   CellHighlight,
   FinishedLens,
   InventoryData,
+  MovementKind,
   SheetId,
   SyncStatus,
   TabId,
@@ -54,33 +67,54 @@ import {
   addCustomSheet,
   type AddSheetOptions,
   applyQuantityChange,
-  barcodeDocId,
+  applyStockDelta,
   buildRedirectBlockedAuthError,
   computeLowStockAlerts,
+  computeMonthlySummariesFromSales,
+  createAuditSession,
   createInitialInventory,
   deleteCustomSheet,
-  finishedDocId,
+  finalizeAndApplyAudit,
   formatFirebaseAuthError,
   getOrderedSheetIds,
+  hasMeaningfulLocalInventory,
   isCoreSheetId,
   isOfflineOrNetworkError,
+  LAST_CLOUD_UID_KEY,
   linkBarcodeToLens,
   LOCAL_STORAGE_KEY,
-  markLensArrived,
-  normalizeBarcodeValue,
+  mergeLocalAndCloudInventory,
+  normalizeArabicDigits,
   parseLegacyOrCurrentBackup,
-  parsePendingSyncState,
   PENDING_REDIRECT_AUTH_KEY,
-  PENDING_SYNC_STORAGE_KEY,
-  type PendingSyncState,
   removeAxisValue,
   renameSheet,
-  sanitizeLowThresholds,
+  SALES_LIVE_WINDOW_DAYS,
   serializeBackup,
-  serializePendingSyncState,
+  setAuditCellCount,
   shouldFlagRedirectSessionLost,
   THEME_STORAGE_KEY,
 } from './utils/inventoryLogic';
+
+function compactInventoryForLocalStorage(data: InventoryData, nowMs = Date.now()): InventoryData {
+  const cutoffMs = nowMs - SALES_LIVE_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+  const oldSales = data.sales.filter((s) => s.t < cutoffMs);
+  if (oldSales.length === 0) return data;
+  const recentSales = data.sales.filter((s) => s.t >= cutoffMs);
+  const nextSummaries = computeMonthlySummariesFromSales(oldSales, data.monthlySummaries, nowMs);
+  return {
+    ...data,
+    sales: recentSales,
+    monthlySummaries: nextSummaries,
+  };
+}
+
+function isStorageQuotaError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = 'name' in err ? String((err as { name?: unknown }).name) : '';
+  const code = 'code' in err ? Number((err as { code?: unknown }).code) : 0;
+  return name === 'QuotaExceededError' || name === 'NS_ERROR_DOM_QUOTA_REACHED' || code === 22 || code === 1014;
+}
 
 function loadInitialData(): InventoryData {
   try {
@@ -107,16 +141,16 @@ function loadInitialTheme(): 'light' | 'dark' {
   return 'light';
 }
 
-function loadInitialPendingSync(): PendingSyncState {
-  try {
-    return parsePendingSyncState(localStorage.getItem(PENDING_SYNC_STORAGE_KEY));
-  } catch {
-    return { pending: false, uid: null, updatedAt: 0, changesCount: 0 };
-  }
+interface CloudConflictPrompt {
+  uid: string;
+  cloudData: InventoryData;
 }
 
 export default function App() {
-  const [data, setData] = useState<InventoryData>(loadInitialData);
+  const [store, dispatch] = useReducer(inventoryReducer, undefined, () =>
+    createInventoryStoreState(loadInitialData()),
+  );
+  const data = store.data;
   const [activeTab, setActiveTab] = useState<TabId>('minus');
   const [theme, setTheme] = useState<'light' | 'dark'>(loadInitialTheme);
   const [highlight, setHighlight] = useState<CellHighlight | null>(null);
@@ -128,15 +162,16 @@ export default function App() {
   );
   const [syncError, setSyncError] = useState('');
   const [authErrorDetails, setAuthErrorDetails] = useState<AuthErrorDetails | null>(null);
-  const [pendingSync, setPendingSync] = useState<PendingSyncState>(loadInitialPendingSync);
-  const [autoSyncedBanner, setAutoSyncedBanner] = useState(false);
+  const [cloudConflict, setCloudConflict] = useState<CloudConflictPrompt | null>(null);
+  const [conflictBusy, setConflictBusy] = useState(false);
+  const [storageWarning, setStorageWarning] = useState('');
   const [addSheetOpen, setAddSheetOpen] = useState(false);
-  const [retryTick, setRetryTick] = useState(0);
+  const [subscribeNonce, setSubscribeNonce] = useState(0);
 
   const authInFlightRef = useRef(false);
-  const autoSyncingRef = useRef(false);
-  const pendingSyncRef = useRef(pendingSync);
-  pendingSyncRef.current = pendingSync;
+  const hasPendingWritesRef = useRef(false);
+  const isOnlineRef = useRef(isOnline);
+  isOnlineRef.current = isOnline;
   const dataRef = useRef(data);
   dataRef.current = data;
 
@@ -155,43 +190,63 @@ export default function App() {
     }
   }, [theme]);
 
-  // Persist locally on every state update
-  useEffect(() => {
+  const persistLocalInventory = useCallback((snapshot: InventoryData) => {
     try {
-      localStorage.setItem(LOCAL_STORAGE_KEY, serializeBackup(data));
-    } catch {
-      // Ignore storage quota errors
+      const compacted = compactInventoryForLocalStorage(snapshot);
+      localStorage.setItem(LOCAL_STORAGE_KEY, serializeBackup(compacted));
+      setStorageWarning('');
+    } catch (err) {
+      if (isStorageQuotaError(err)) {
+        setStorageWarning(
+          'امتلأت مساحة التخزين المحلية للمتصفح (LocalStorage). احفظ نسخة احتياطية JSON أو فعّل المزامنة السحابية حتى لا تُفقد آخر التعديلات.',
+        );
+      }
     }
-  }, [data]);
+  }, []);
 
-  // Persist pending offline sync state
+  // Debounced local persistence (450ms) + flush on page unload
   useEffect(() => {
-    try {
-      localStorage.setItem(PENDING_SYNC_STORAGE_KEY, serializePendingSyncState(pendingSync));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [pendingSync]);
-
-  // Auto-hide auto-synced confirmation toast
-  useEffect(() => {
-    if (!autoSyncedBanner) return;
-    const timer = window.setTimeout(() => setAutoSyncedBanner(false), 5000);
+    const timer = window.setTimeout(() => {
+      persistLocalInventory(data);
+    }, 450);
     return () => window.clearTimeout(timer);
-  }, [autoSyncedBanner]);
+  }, [data, persistLocalInventory]);
 
-  const markOfflinePending = useCallback((uid: string) => {
-    setPendingSync((prev) => ({
-      pending: true,
-      uid,
-      updatedAt: Date.now(),
-      changesCount: (prev.uid === uid || !prev.uid ? prev.changesCount : 0) + 1,
-    }));
-  }, []);
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      persistLocalInventory(dataRef.current);
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [persistLocalInventory]);
 
-  const clearOfflinePending = useCallback(() => {
-    setPendingSync({ pending: false, uid: null, updatedAt: 0, changesCount: 0 });
-  }, []);
+  // Auto-hide Undo toast after 8 seconds
+  useEffect(() => {
+    if (!store.undoEntry) return;
+    const timer = window.setTimeout(() => {
+      dispatch({ type: 'DISMISS_UNDO' });
+    }, 8000);
+    return () => window.clearTimeout(timer);
+  }, [store.undoEntry]);
+
+  // Keep syncStatus aligned with network state without recreating active Firestore listeners
+  useEffect(() => {
+    if (!user) {
+      setSyncStatus(isOnline ? 'local' : 'offline');
+      return;
+    }
+    if (!isOnline) {
+      setSyncStatus(hasPendingWritesRef.current ? 'pending' : 'offline');
+    } else {
+      setSyncStatus((prev) =>
+        prev === 'offline' || prev === 'pending'
+          ? hasPendingWritesRef.current
+            ? 'syncing'
+            : 'synced'
+          : prev,
+      );
+    }
+  }, [isOnline, user]);
 
   // Firebase Auth listener & redirect completion
   useEffect(() => {
@@ -256,83 +311,57 @@ export default function App() {
     };
   }, []);
 
-  // Automatic retry probe when pending offline edits exist or flaky network dropped
-  useEffect(() => {
-    if (!user) return;
-    if (!pendingSync.pending && isOnline) return;
-
-    const triggerRetry = () => {
-      if (typeof navigator === 'undefined' || navigator.onLine) {
-        reportNetworkOnline();
-        setRetryTick((t) => t + 1);
-      }
-    };
-
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') triggerRetry();
-    };
-
-    window.addEventListener('focus', triggerRetry);
-    document.addEventListener('visibilitychange', handleVisibility);
-    const interval = window.setInterval(triggerRetry, 15000);
-
-    return () => {
-      window.removeEventListener('focus', triggerRetry);
-      document.removeEventListener('visibilitychange', handleVisibility);
-      window.clearInterval(interval);
-    };
-  }, [user, pendingSync.pending, isOnline]);
-
-  // Real-time Firestore Subscription + Automatic Reconnect Sync
+  // Real-time Firestore Subscription + First Sign-in Conflict Detection
   useEffect(() => {
     let unsubFirestore: (() => void) | null = null;
     let cancelled = false;
 
     if (!user) {
-      setSyncStatus(isOnline ? 'local' : 'offline');
+      hasPendingWritesRef.current = false;
+      setCloudConflict(null);
+      setSyncStatus(isOnlineRef.current ? 'local' : 'offline');
       return () => {
         cancelled = true;
       };
     }
 
-    if (!isOnline) {
+    const startSubscription = async () => {
       setSyncError('');
-      setSyncStatus(pendingSyncRef.current.pending ? 'pending' : 'offline');
-      return () => {
-        cancelled = true;
-      };
-    }
+      setSyncStatus(
+        isOnlineRef.current ? 'connecting' : hasPendingWritesRef.current ? 'pending' : 'offline',
+      );
 
-    const connectAndSync = async () => {
-      setSyncError('');
-      const hasPendingForUser =
-        pendingSyncRef.current.pending &&
-        (!pendingSyncRef.current.uid || pendingSyncRef.current.uid === user.uid);
+      let lastCloudUid: string | null = null;
+      try {
+        lastCloudUid = localStorage.getItem(LAST_CLOUD_UID_KEY);
+      } catch {
+        // Ignore storage read errors
+      }
 
-      if (hasPendingForUser && !autoSyncingRef.current) {
-        autoSyncingRef.current = true;
-        setSyncStatus('syncing');
+      if (isOnlineRef.current && lastCloudUid !== user.uid) {
         try {
-          await pushLocalInventoryToCloud(user.uid, dataRef.current);
+          const snapshot = await fetchCloudInventorySnapshot(user.uid);
           if (cancelled) return;
-          reportNetworkOnline();
-          clearOfflinePending();
-          setAutoSyncedBanner(true);
+          if (snapshot.exists && snapshot.data && hasMeaningfulLocalInventory(dataRef.current)) {
+            setCloudConflict({ uid: user.uid, cloudData: snapshot.data });
+            setSyncStatus('pending');
+            return;
+          }
+          try {
+            localStorage.setItem(LAST_CLOUD_UID_KEY, user.uid);
+          } catch {
+            // Ignore storage write errors
+          }
         } catch (err) {
           if (cancelled) return;
           if (!navigator.onLine || isOfflineOrNetworkError(err)) {
             reportNetworkOffline();
-            setSyncStatus('pending');
+          } else {
+            setSyncStatus('error');
+            setSyncError(err instanceof Error ? err.message : 'تعذر التحقق من بيانات السحابة');
             return;
           }
-          setSyncStatus('error');
-          setSyncError(err instanceof Error ? err.message : 'تعذر مزامنة التعديلات المعلقة');
-          return;
-        } finally {
-          autoSyncingRef.current = false;
         }
-      } else {
-        setSyncStatus('connecting');
       }
 
       if (cancelled) return;
@@ -340,26 +369,38 @@ export default function App() {
       try {
         const unsub = await subscribeToCloudInventory(user.uid, dataRef.current, {
           onData: (updater) => {
-            if (!cancelled && !pendingSyncRef.current.pending) {
-              setData((prev) => updater(prev));
+            if (!cancelled) {
+              dispatch({ type: 'APPLY_CLOUD_UPDATER', updater });
+            }
+          },
+          onMetadataChange: ({ hasPendingWrites }) => {
+            if (cancelled) return;
+            hasPendingWritesRef.current = hasPendingWrites;
+            if (!navigator.onLine) {
+              setSyncStatus(hasPendingWrites ? 'pending' : 'offline');
+            } else {
+              setSyncStatus(hasPendingWrites ? 'syncing' : 'synced');
             }
           },
           onReady: () => {
-            if (!cancelled) {
-              reportNetworkOnline();
-              setSyncStatus(pendingSyncRef.current.pending ? 'pending' : 'synced');
+            if (cancelled) return;
+            reportNetworkOnline();
+            try {
+              localStorage.setItem(LAST_CLOUD_UID_KEY, user.uid);
+            } catch {
+              // Ignore storage write errors
             }
+            setSyncStatus(hasPendingWritesRef.current ? 'syncing' : 'synced');
           },
           onError: (err) => {
-            if (!cancelled) {
-              if (!navigator.onLine || isOfflineOrNetworkError(err)) {
-                reportNetworkOffline();
-                setSyncStatus(pendingSyncRef.current.pending ? 'pending' : 'offline');
-                setSyncError('');
-              } else {
-                setSyncStatus('error');
-                setSyncError(err.message);
-              }
+            if (cancelled) return;
+            if (!navigator.onLine || isOfflineOrNetworkError(err)) {
+              reportNetworkOffline();
+              setSyncStatus(hasPendingWritesRef.current ? 'pending' : 'offline');
+              setSyncError('');
+            } else {
+              setSyncStatus('error');
+              setSyncError(err.message);
             }
           },
         });
@@ -372,7 +413,7 @@ export default function App() {
         if (!cancelled) {
           if (!navigator.onLine || isOfflineOrNetworkError(err)) {
             reportNetworkOffline();
-            setSyncStatus(pendingSyncRef.current.pending ? 'pending' : 'offline');
+            setSyncStatus(hasPendingWritesRef.current ? 'pending' : 'offline');
             setSyncError('');
           } else {
             setSyncStatus('error');
@@ -382,34 +423,33 @@ export default function App() {
       }
     };
 
-    void connectAndSync();
+    void startSubscription();
 
     return () => {
       cancelled = true;
       if (unsubFirestore) unsubFirestore();
     };
-  }, [user, isOnline, retryTick, clearOfflinePending]);
+  }, [user, subscribeNonce]);
 
   const runCloudTask = useCallback(
     async (task: () => Promise<void>) => {
       if (!user) return;
-      if (!isOnline || pendingSyncRef.current.pending) {
-        markOfflinePending(user.uid);
+      setSyncError('');
+      if (!navigator.onLine) {
         setSyncStatus('pending');
-        setSyncError('');
-        return;
+      } else {
+        setSyncStatus('syncing');
       }
 
-      setSyncStatus('syncing');
-      setSyncError('');
       try {
         await task();
-        reportNetworkOnline();
-        setSyncStatus('synced');
+        if (navigator.onLine) {
+          reportNetworkOnline();
+          setSyncStatus(hasPendingWritesRef.current ? 'syncing' : 'synced');
+        }
       } catch (err) {
         if (!navigator.onLine || isOfflineOrNetworkError(err)) {
           reportNetworkOffline();
-          markOfflinePending(user.uid);
           setSyncStatus('pending');
           setSyncError('');
           return;
@@ -418,128 +458,216 @@ export default function App() {
         setSyncError(err instanceof Error ? err.message : 'فشلت المزامنة السحابية');
       }
     },
-    [user, isOnline, markOfflinePending],
+    [user],
   );
+
+  const dispatchCloudEffect = useCallback(
+    (uid: string, fx: CloudEffect) => {
+      switch (fx.type) {
+        case 'quantity':
+          return syncQuantityMutation(
+            uid,
+            fx.sheetId,
+            fx.sph,
+            fx.cyl,
+            fx.newQty,
+            fx.delta,
+            fx.isDelta,
+            fx.outcome,
+          );
+        case 'undo':
+          return syncUndoMutation(
+            uid,
+            fx.sheetId,
+            fx.sph,
+            fx.cyl,
+            fx.restoreQty,
+            fx.currentQty,
+            fx.saleIdToDelete,
+            fx.finishedIdToDelete,
+            fx.finishedToRestore,
+          );
+        case 'saleMode':
+          return syncSaleMode(uid, fx.saleMode);
+        case 'thresholds':
+          return syncLowThresholds(uid, fx.lowThresholds, fx.sheetIds);
+        case 'createSheet':
+          return syncCreateCustomSheet(uid, fx.sheetId, fx.sheet, fx.sheetOrder, fx.lowThresholds);
+        case 'renameSheet':
+          return syncRenameSheet(uid, fx.sheetId, fx.name);
+        case 'deleteSheet':
+          return syncDeleteCustomSheet(
+            uid,
+            fx.sheetId,
+            fx.sheetOrder,
+            fx.lowThresholds,
+            fx.removedFinishedIds,
+            fx.removedBarcodeIds,
+          );
+        case 'axis':
+          return syncAxisMutation(
+            uid,
+            fx.sheetId,
+            fx.nextSheet,
+            fx.removedFinishedIds,
+            fx.removedCellKeys,
+          );
+        case 'restockFinished':
+          return syncRestockFinished(
+            uid,
+            fx.sheetId,
+            fx.sph,
+            fx.cyl,
+            fx.newQty,
+            fx.finishedId,
+          );
+        case 'dropFinished':
+          return syncDropFinished(uid, fx.finishedId);
+        case 'linkBarcode':
+          return syncBarcodeMapping(uid, fx.mapping);
+        case 'unlinkBarcode':
+          return syncRemoveBarcodeMapping(uid, fx.barcodeId);
+        case 'clearSales':
+          return syncClearSales(uid, fx.saleIds, fx.summariesToSave);
+        case 'upsertAudit':
+          return syncUpsertAudit(uid, fx.audit);
+        case 'finalizeAudit':
+          return syncFinalizeAuditAndApply(uid, fx.audit, fx.appliedOutcomes);
+        case 'deleteAudit':
+          return syncDeleteAudit(uid, fx.auditId);
+        default:
+          return Promise.resolve();
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (store.pendingEffects.length === 0) return;
+    const effects = store.pendingEffects;
+    dispatch({ type: 'ACK_CLOUD_EFFECTS', effectIds: effects.map((fx) => fx.id) });
+    if (!user) return;
+    for (const fx of effects) {
+      void runCloudTask(() => dispatchCloudEffect(user.uid, fx));
+    }
+  }, [store.pendingEffects, user, runCloudTask, dispatchCloudEffect]);
 
   const handleQuantityChange = useCallback(
-    (sheetId: SheetId, sph: string, cyl: string, rawVal: string) => {
-      const outcome = applyQuantityChange(dataRef.current, sheetId, sph, cyl, rawVal);
-      if (!outcome.changed) return;
-
-      setData(outcome.nextData);
-      if (user) {
-        void runCloudTask(() =>
-          syncQuantityMutation(user.uid, sheetId, outcome.nextData.sheets[sheetId], outcome),
-        );
+    (
+      sheetId: SheetId,
+      sph: string,
+      cyl: string,
+      rawVal: string,
+      movementKind?: MovementKind,
+    ): { ok: boolean; error?: string } => {
+      const check = applyQuantityChange(dataRef.current, sheetId, sph, cyl, rawVal, Date.now(), {
+        movementKind,
+      });
+      if (check.error) {
+        return { ok: false, error: check.error };
       }
-    },
-    [user, runCloudTask],
-  );
-
-  const handleToggleSaleMode = useCallback(
-    (enabled: boolean) => {
-      setData((prev) => ({ ...prev, saleMode: enabled, _t: Date.now() }));
-      if (user) {
-        void runCloudTask(() => syncSaleMode(user.uid, enabled));
+      if (!check.changed) {
+        return { ok: true };
       }
-    },
-    [user, runCloudTask],
-  );
-
-  const handleUpdateThreshold = useCallback(
-    (sheetId: SheetId, value: number) => {
-      const orderedIds = getOrderedSheetIds(dataRef.current);
-      const nextThresholds = sanitizeLowThresholds(
-        {
-          ...dataRef.current.lowThresholds,
-          [sheetId]: value,
-        },
-        orderedIds,
-      );
-      setData((prev) => ({
-        ...prev,
-        lowThresholds: nextThresholds,
-        _t: Date.now(),
-      }));
-      if (user) {
-        void runCloudTask(() => syncLowThresholds(user.uid, nextThresholds, orderedIds));
-      }
-    },
-    [user, runCloudTask],
-  );
-
-  const handleAddSheet = useCallback(
-    (options: AddSheetOptions) => {
-      const outcome = addCustomSheet(dataRef.current, options);
-      if (!outcome.ok || !outcome.newSheetId || !outcome.newSheet) {
-        return { ok: false, error: outcome.error };
-      }
-
-      setData(outcome.nextData);
-      setHighlight(null);
-      setActiveTab(outcome.newSheetId);
-
-      if (user) {
-        const newId = outcome.newSheetId;
-        const newSheet = outcome.newSheet;
-        const nextOrder = outcome.nextData.sheetOrder;
-        const nextThresholds = outcome.nextData.lowThresholds;
-        void runCloudTask(() =>
-          syncCreateCustomSheet(user.uid, newId, newSheet, nextOrder, nextThresholds),
-        );
-      }
+      dispatch({
+        type: 'SET_QUANTITY',
+        sheetId,
+        sph,
+        cyl,
+        rawVal,
+        movementKind,
+      });
       return { ok: true };
     },
-    [user, runCloudTask],
+    [],
   );
 
-  const handleRenameSheet = useCallback(
-    (sheetId: SheetId, newName: string) => {
-      const outcome = renameSheet(dataRef.current, sheetId, newName);
-      if (!outcome.ok || !outcome.name) {
-        return { ok: false, error: outcome.error };
+  const handleReceiveOrReturn = useCallback(
+    (
+      sheetId: SheetId,
+      sph: string,
+      cyl: string,
+      deltaStr: string,
+      kind: 'receive' | 'return',
+    ): { ok: boolean; error?: string } => {
+      const check = applyStockDelta(dataRef.current, sheetId, sph, cyl, deltaStr, kind);
+      if (check.error || !check.changed) {
+        return { ok: false, error: check.error || 'تعذر تنفيذ الحركة' };
       }
-      setData(outcome.nextData);
-      if (user) {
-        const cleanName = outcome.name;
-        void runCloudTask(() => syncRenameSheet(user.uid, sheetId, cleanName));
-      }
+      const delta = Number(normalizeArabicDigits(deltaStr).trim());
+      dispatch({
+        type: 'DELTA_QUANTITY',
+        sheetId,
+        sph,
+        cyl,
+        delta,
+        movementKind: kind,
+      });
       return { ok: true };
     },
-    [user, runCloudTask],
+    [],
   );
 
-  const handleDeleteSheet = useCallback(
-    (sheetId: SheetId) => {
-      const outcome = deleteCustomSheet(dataRef.current, sheetId);
-      if (!outcome.ok) {
-        return { ok: false, error: outcome.error };
-      }
-      setData(outcome.nextData);
-      setHighlight(null);
-      setActiveTab((prev) =>
-        prev === sheetId ? outcome.nextData.sheetOrder[0] || 'minus' : prev,
-      );
-      if (user) {
-        const nextOrder = outcome.nextData.sheetOrder;
-        const nextThresholds = outcome.nextData.lowThresholds;
-        const removedFinishedIds = outcome.removedFinishedIds;
-        const removedBarcodeIds = outcome.removedBarcodeIds;
-        void runCloudTask(() =>
-          syncDeleteCustomSheet(
-            user.uid,
-            sheetId,
-            nextOrder,
-            nextThresholds,
-            removedFinishedIds,
-            removedBarcodeIds,
-          ),
-        );
-      }
-      return { ok: true };
+  const handleStepQuantity = useCallback(
+    (
+      sheetId: SheetId,
+      sph: string,
+      cyl: string,
+      delta: number,
+      movementKind: MovementKind,
+    ) => {
+      dispatch({
+        type: 'DELTA_QUANTITY',
+        sheetId,
+        sph,
+        cyl,
+        delta,
+        movementKind,
+      });
     },
-    [user, runCloudTask],
+    [],
   );
+
+  const handleToggleSaleMode = useCallback((enabled: boolean) => {
+    dispatch({ type: 'TOGGLE_SALE_MODE', enabled });
+  }, []);
+
+  const handleUpdateThreshold = useCallback((sheetId: SheetId, value: number) => {
+    dispatch({ type: 'UPDATE_THRESHOLD', sheetId, value });
+  }, []);
+
+  const handleAddSheet = useCallback((options: AddSheetOptions) => {
+    const check = addCustomSheet(dataRef.current, options);
+    if (!check.ok || !check.newSheetId) {
+      return { ok: false, error: check.error };
+    }
+    dispatch({ type: 'ADD_SHEET', options });
+    setHighlight(null);
+    setActiveTab(check.newSheetId);
+    return { ok: true };
+  }, []);
+
+  const handleRenameSheet = useCallback((sheetId: SheetId, newName: string) => {
+    const check = renameSheet(dataRef.current, sheetId, newName);
+    if (!check.ok) {
+      return { ok: false, error: check.error };
+    }
+    dispatch({ type: 'RENAME_SHEET', sheetId, name: newName });
+    return { ok: true };
+  }, []);
+
+  const handleDeleteSheet = useCallback((sheetId: SheetId) => {
+    const check = deleteCustomSheet(dataRef.current, sheetId);
+    if (!check.ok) {
+      return { ok: false, error: check.error };
+    }
+    dispatch({ type: 'DELETE_SHEET', sheetId });
+    setHighlight(null);
+    setActiveTab((prev) =>
+      prev === sheetId ? check.nextData.sheetOrder[0] || 'minus' : prev,
+    );
+    return { ok: true };
+  }, []);
 
   const handleUpdateStock = useCallback(
     (sheetId: SheetId, sph: string, cyl: string, nextQty: number) => {
@@ -548,141 +676,81 @@ export default function App() {
     [handleQuantityChange],
   );
 
-  const handleAddAxis = useCallback(
-    (sheetId: SheetId, axisType: AxisType, val: string) => {
-      const outcome = addAxisValue(dataRef.current, sheetId, axisType, val);
-      if (!outcome.ok) return { ok: false, error: outcome.error };
+  const handleAddAxis = useCallback((sheetId: SheetId, axisType: AxisType, val: string) => {
+    const check = addAxisValue(dataRef.current, sheetId, axisType, val);
+    if (!check.ok) return { ok: false, error: check.error };
+    dispatch({ type: 'ADD_AXIS', sheetId, axisType, val });
+    return { ok: true };
+  }, []);
 
-      setData(outcome.nextData);
-      if (user) {
-        void runCloudTask(() =>
-          syncAxisMutation(
-            user.uid,
-            sheetId,
-            outcome.nextData.sheets[sheetId],
-            outcome.removedFinishedIds,
-          ),
-        );
-      }
-      return { ok: true };
-    },
-    [user, runCloudTask],
-  );
+  const handleRemoveAxis = useCallback((sheetId: SheetId, axisType: AxisType, val: string) => {
+    const check = removeAxisValue(dataRef.current, sheetId, axisType, val);
+    if (!check.ok) return { ok: false, error: check.error };
+    dispatch({ type: 'REMOVE_AXIS', sheetId, axisType, val });
+    return { ok: true };
+  }, []);
 
-  const handleRemoveAxis = useCallback(
-    (sheetId: SheetId, axisType: AxisType, val: string) => {
-      const outcome = removeAxisValue(dataRef.current, sheetId, axisType, val);
-      if (!outcome.ok) return { ok: false, error: outcome.error };
+  const handleArrived = useCallback((item: FinishedLens, qty: number) => {
+    if (!Number.isInteger(qty) || qty <= 0) return;
+    dispatch({ type: 'MARK_ARRIVED', item, qty });
+  }, []);
 
-      setData(outcome.nextData);
-      if (user) {
-        void runCloudTask(() =>
-          syncAxisMutation(
-            user.uid,
-            sheetId,
-            outcome.nextData.sheets[sheetId],
-            outcome.removedFinishedIds,
-          ),
-        );
-      }
-      return { ok: true };
-    },
-    [user, runCloudTask],
-  );
-
-  const handleArrived = useCallback(
-    (item: FinishedLens, qty: number) => {
-      const outcome = markLensArrived(dataRef.current, item.s, item.r, item.c, qty);
-      if (!outcome.ok) return;
-
-      setData(outcome.nextData);
-      if (user) {
-        const docId = item.id || finishedDocId(item.s, item.r, item.c);
-        void runCloudTask(() =>
-          syncRestockFinished(user.uid, item.s, outcome.nextData.sheets[item.s], docId),
-        );
-      }
-    },
-    [user, runCloudTask],
-  );
-
-  const handleDropFinished = useCallback(
-    (item: FinishedLens) => {
-      const docId = item.id || finishedDocId(item.s, item.r, item.c);
-      setData((prev) => ({
-        ...prev,
-        _t: Date.now(),
-        finished: prev.finished.filter((f) => !(f.s === item.s && f.r === item.r && f.c === item.c)),
-      }));
-      if (user) {
-        void runCloudTask(() => syncDropFinished(user.uid, docId));
-      }
-    },
-    [user, runCloudTask],
-  );
+  const handleDropFinished = useCallback((item: FinishedLens) => {
+    dispatch({ type: 'DROP_FINISHED', item });
+  }, []);
 
   const handleJumpToCell = useCallback((sheetId: SheetId, sph: string, cyl: string) => {
     setActiveTab(sheetId);
     setHighlight({ s: sheetId, r: sph, c: cyl });
   }, []);
 
-  const handleQuickSellOne = useCallback(
-    (sheetId: SheetId, sph: string, cyl: string, currentQty: number) => {
-      handleQuantityChange(sheetId, sph, cyl, String(Math.max(0, currentQty - 1)));
-    },
-    [handleQuantityChange],
-  );
-
-  const handleSetExactQuantity = useCallback(
-    (sheetId: SheetId, sph: string, cyl: string, nextQty: number) => {
-      handleQuantityChange(sheetId, sph, cyl, String(Math.max(0, Math.floor(nextQty))));
-    },
-    [handleQuantityChange],
-  );
-
   const handleLinkBarcode = useCallback(
     (rawCode: string, sheetId: SheetId, sph: string, cyl: string) => {
-      const outcome = linkBarcodeToLens(dataRef.current, rawCode, sheetId, sph, cyl);
-      if (!outcome.ok || !outcome.mapping) {
-        return { ok: false, error: outcome.error };
+      const check = linkBarcodeToLens(dataRef.current, rawCode, sheetId, sph, cyl);
+      if (!check.ok) {
+        return { ok: false, error: check.error };
       }
-      setData(outcome.nextData);
-      if (user) {
-        const mapping = outcome.mapping;
-        void runCloudTask(() => syncBarcodeMapping(user.uid, mapping));
-      }
+      dispatch({ type: 'LINK_BARCODE', rawCode, sheetId, sph, cyl });
       return { ok: true };
     },
-    [user, runCloudTask],
+    [],
   );
 
-  const handleUnlinkBarcode = useCallback(
-    (rawCode: string) => {
-      const code = normalizeBarcodeValue(rawCode);
-      const existing = dataRef.current.barcodes?.[code];
-      if (!existing) return;
-      const bId = existing.id || barcodeDocId(code);
-      setData((prev) => {
-        const nextBarcodes = { ...prev.barcodes };
-        delete nextBarcodes[code];
-        return { ...prev, barcodes: nextBarcodes, _t: Date.now() };
-      });
-      if (user) {
-        void runCloudTask(() => syncRemoveBarcodeMapping(user.uid, bId));
-      }
-    },
-    [user, runCloudTask],
-  );
+  const handleUnlinkBarcode = useCallback((rawCode: string) => {
+    dispatch({ type: 'UNLINK_BARCODE', rawCode });
+  }, []);
 
   const handleClearSales = useCallback(() => {
-    const saleIds = dataRef.current.sales
-      .map((s) => s.id)
-      .filter((id): id is string => typeof id === 'string' && id.length > 0);
-    setData((prev) => ({ ...prev, sales: [], _t: Date.now() }));
-    if (user && saleIds.length > 0) {
-      void runCloudTask(() => syncClearSales(user.uid, saleIds));
-    }
-  }, [user, runCloudTask]);
+    dispatch({ type: 'CLEAR_SALES' });
+  }, []);
+
+  const handleStartAudit = useCallback((sheetId: SheetId) => {
+    const check = createAuditSession(dataRef.current, sheetId);
+    if (!check.ok) return { ok: false, error: check.error };
+    dispatch({ type: 'START_AUDIT', sheetId });
+    return { ok: true };
+  }, []);
+
+  const handleSetAuditCount = useCallback(
+    (auditId: string, sph: string, cyl: string, rawVal: string) => {
+      const check = setAuditCellCount(dataRef.current, auditId, sph, cyl, rawVal);
+      if (!check.ok) return { ok: false, error: check.error };
+      dispatch({ type: 'SET_AUDIT_COUNT', auditId, sph, cyl, rawVal });
+      return { ok: true };
+    },
+    [],
+  );
+
+  const handleFinalizeAudit = useCallback((auditId: string, applyChanges: boolean) => {
+    const check = finalizeAndApplyAudit(dataRef.current, auditId, applyChanges);
+    if (!check.ok) return { ok: false, error: check.error };
+    dispatch({ type: 'FINALIZE_AUDIT', auditId, applyChanges });
+    return { ok: true };
+  }, []);
+
+  const handleDeleteAudit = useCallback((auditId: string) => {
+    dispatch({ type: 'DELETE_AUDIT', auditId });
+  }, []);
 
   const handleGoogleSignIn = useCallback(async () => {
     if (authInFlightRef.current) return;
@@ -721,14 +789,51 @@ export default function App() {
 
   const handleSignOut = useCallback(async () => {
     setAuthErrorDetails(null);
-    clearOfflinePending();
+    setCloudConflict(null);
+    try {
+      localStorage.removeItem(LAST_CLOUD_UID_KEY);
+    } catch {
+      // Ignore storage errors
+    }
     await signOut(auth);
-  }, [clearOfflinePending]);
+  }, []);
+
+  const handleResolveConflict = useCallback(
+    async (choice: 'cloud' | 'local' | 'merge') => {
+      if (!cloudConflict) return;
+      const { uid, cloudData } = cloudConflict;
+      setConflictBusy(true);
+      setSyncError('');
+      try {
+        if (choice === 'cloud') {
+          dispatch({ type: 'REPLACE_DATA', nextData: cloudData });
+        } else if (choice === 'local') {
+          await pushLocalInventoryToCloud(uid, dataRef.current);
+        } else {
+          const merged = mergeLocalAndCloudInventory(dataRef.current, cloudData);
+          dispatch({ type: 'REPLACE_DATA', nextData: merged });
+          await pushLocalInventoryToCloud(uid, merged);
+        }
+        try {
+          localStorage.setItem(LAST_CLOUD_UID_KEY, uid);
+        } catch {
+          // Ignore storage write errors
+        }
+        setCloudConflict(null);
+        setSubscribeNonce((n) => n + 1);
+      } catch (err) {
+        setSyncStatus('error');
+        setSyncError(err instanceof Error ? err.message : 'تعذر حل تعارض المزامنة');
+      } finally {
+        setConflictBusy(false);
+      }
+    },
+    [cloudConflict],
+  );
 
   const handlePushNow = useCallback(async () => {
     if (!user) return;
     if (!isOnline) {
-      markOfflinePending(user.uid);
       setSyncStatus('pending');
       return;
     }
@@ -736,11 +841,9 @@ export default function App() {
     setSyncError('');
     try {
       await pushLocalInventoryToCloud(user.uid, dataRef.current);
-      clearOfflinePending();
       setSyncStatus('synced');
     } catch (err) {
       if (!navigator.onLine || isOfflineOrNetworkError(err)) {
-        markOfflinePending(user.uid);
         setSyncStatus('pending');
         setSyncError('');
         return;
@@ -750,7 +853,7 @@ export default function App() {
       setSyncError(msg);
       throw err;
     }
-  }, [user, isOnline, markOfflinePending, clearOfflinePending]);
+  }, [user, isOnline]);
 
   const handleExportBackup = useCallback(() => {
     const json = serializeBackup(dataRef.current);
@@ -768,11 +871,10 @@ export default function App() {
       try {
         const text = await file.text();
         const imported = parseLegacyOrCurrentBackup(text);
-        setData(imported);
+        dispatch({ type: 'REPLACE_DATA', nextData: imported });
 
         if (user) {
           if (!isOnline) {
-            markOfflinePending(user.uid);
             setSyncStatus('pending');
             return {
               ok: true,
@@ -782,13 +884,11 @@ export default function App() {
           setSyncStatus('syncing');
           setSyncError('');
           try {
-            await pushLocalInventoryToCloud(user.uid, imported);
-            clearOfflinePending();
+            await replaceCloudWithBackupToCloud(user.uid, imported);
             setSyncStatus('synced');
             return { ok: true, message: 'تم استرجاع النسخة الاحتياطية ومزامنتها مع السحابة بنجاح.' };
           } catch (err) {
             if (!navigator.onLine || isOfflineOrNetworkError(err)) {
-              markOfflinePending(user.uid);
               setSyncStatus('pending');
               return {
                 ok: true,
@@ -807,10 +907,14 @@ export default function App() {
         };
       }
     },
-    [user, isOnline, markOfflinePending, clearOfflinePending],
+    [user, isOnline],
   );
 
   const lowStockAlerts = useMemo(() => computeLowStockAlerts(data), [data]);
+  const activeAuditCount = useMemo(
+    () => (data.audits || []).filter((a) => a.status === 'in_progress').length,
+    [data.audits],
+  );
   const orderedSheetIds = useMemo(() => getOrderedSheetIds(data), [data]);
   const sheetTabs = useMemo(
     () => orderedSheetIds.map((id) => ({ id, name: data.sheets[id]?.name || id })),
@@ -818,7 +922,12 @@ export default function App() {
   );
 
   const activeSheet =
-    activeTab !== 'fin' && activeTab !== 'search' && activeTab !== 'stats' && activeTab !== 'cloud' && activeTab !== 'qr'
+    activeTab !== 'fin' &&
+    activeTab !== 'search' &&
+    activeTab !== 'stats' &&
+    activeTab !== 'cloud' &&
+    activeTab !== 'qr' &&
+    activeTab !== 'audit'
       ? data.sheets[activeTab]
       : undefined;
 
@@ -836,12 +945,12 @@ export default function App() {
         onOpenAddSheet={() => setAddSheetOpen(true)}
         finishedCount={data.finished.length}
         lowAlertCount={lowStockAlerts.length}
+        activeAuditCount={activeAuditCount}
         theme={theme}
         onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
         user={user}
         syncStatus={syncStatus}
         isOnline={isOnline}
-        pendingChangesCount={pendingSync.pending ? pendingSync.changesCount : 0}
       />
 
       <main className="max-w-[1440px] mx-auto px-3 sm:px-6 py-4 sm:py-6 print:max-w-none print:px-0 print:py-0">
@@ -855,6 +964,7 @@ export default function App() {
             highlight={highlight}
             onToggleSaleMode={handleToggleSaleMode}
             onQuantityChange={handleQuantityChange}
+            onReceiveOrReturn={handleReceiveOrReturn}
             onAddAxis={handleAddAxis}
             onRemoveAxis={handleRemoveAxis}
             onRenameSheet={handleRenameSheet}
@@ -881,8 +991,8 @@ export default function App() {
           <SearchLensesView
             data={data}
             onJumpToCell={handleJumpToCell}
-            onQuickSellOne={handleQuickSellOne}
-            onSetQuantity={handleSetExactQuantity}
+            onStepQuantity={handleStepQuantity}
+            onSetQuantity={handleQuantityChange}
             onLinkBarcode={handleLinkBarcode}
             onUnlinkBarcode={handleUnlinkBarcode}
           />
@@ -894,13 +1004,22 @@ export default function App() {
           <MonthlyStatsView data={data} onClearSales={handleClearSales} />
         )}
 
+        {activeTab === 'audit' && (
+          <AuditSessionView
+            data={data}
+            onStartAudit={handleStartAudit}
+            onSetAuditCount={handleSetAuditCount}
+            onFinalizeAudit={handleFinalizeAudit}
+            onDeleteAudit={handleDeleteAudit}
+          />
+        )}
+
         {activeTab === 'cloud' && (
           <CloudSyncView
             user={user}
             syncStatus={syncStatus}
             syncError={syncError}
             isOnline={isOnline}
-            pendingSync={pendingSync}
             initialAuthError={authErrorDetails}
             onGoogleSignIn={handleGoogleSignIn}
             onGoogleRedirectSignIn={handleGoogleRedirectSignIn}
@@ -919,6 +1038,85 @@ export default function App() {
         onCreate={handleAddSheet}
       />
 
+      {cloudConflict && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cloud-conflict-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4 print:hidden"
+        >
+          <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-5 sm:p-6 shadow-xl space-y-4">
+            <div className="flex items-center gap-2.5 text-slate-900 dark:text-slate-100">
+              <Cloud className="w-5 h-5 text-blue-600 dark:text-blue-400 shrink-0" aria-hidden="true" />
+              <h2 id="cloud-conflict-title" className="text-base sm:text-lg font-bold">
+                يوجد بيانات مخزن محلية وسحابية — اختر طريقة المتابعة
+              </h2>
+            </div>
+
+            <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+              هذا الجهاز يحتوي على بيانات محلية مسجلة مسبقًا، كما يوجد مخزون محفوظ على حسابك السحابي. اختر كيف تريد المزامنة دون فقدان بياناتك:
+            </p>
+
+            <div className="space-y-2 text-xs text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800/60 rounded-xl p-3">
+              <div>
+                • <strong className="text-slate-800 dark:text-slate-200">استخدام بيانات السحابة:</strong> تحميل المخزون من السحابة إلى هذا الجهاز.
+              </div>
+              <div>
+                • <strong className="text-slate-800 dark:text-slate-200">رفع بيانات هذا الجهاز:</strong> تحديث السحابة ببيانات هذا الجهاز مع الحفاظ على سجل المبيعات التاريخي.
+              </div>
+              <div>
+                • <strong className="text-slate-800 dark:text-slate-200">دمج البيانات:</strong> الاحتفاظ بكميات السحابة مع دمج المبيعات والخلصانة والباركود والصفحات الإضافية بلا تكرار.
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={conflictBusy}
+                onClick={() => void handleResolveConflict('cloud')}
+                className="px-3.5 py-2 text-sm font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors disabled:opacity-60"
+              >
+                استخدام بيانات السحابة
+              </button>
+              <button
+                type="button"
+                disabled={conflictBusy}
+                onClick={() => void handleResolveConflict('local')}
+                className="px-3.5 py-2 text-sm font-medium border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/50 rounded-lg transition-colors disabled:opacity-60"
+              >
+                رفع بيانات هذا الجهاز
+              </button>
+              <button
+                type="button"
+                disabled={conflictBusy}
+                onClick={() => void handleResolveConflict('merge')}
+                className="px-4 py-2 text-sm font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition-colors disabled:opacity-60"
+              >
+                دمج البيانات (مستحسن)
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {storageWarning && (
+        <div
+          role="alert"
+          className="fixed top-16 left-4 z-40 max-w-md flex items-start gap-2.5 rounded-xl bg-red-600 text-white px-4 py-3 text-xs sm:text-sm shadow-lg print:hidden"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          <span className="flex-1">{storageWarning}</span>
+          <button
+            type="button"
+            onClick={() => setStorageWarning('')}
+            aria-label="إغلاق تحذير مساحة التخزين"
+            className="p-0.5 text-red-100 hover:text-white shrink-0"
+          >
+            <X className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
       {!isOnline && (
         <div
           role="status"
@@ -928,21 +1126,36 @@ export default function App() {
           <WifiOff className="w-4 h-4 shrink-0" aria-hidden="true" />
           <span>
             وضع الأوفلاين — العمل محفوظ محليًا
-            {user && pendingSync.pending
-              ? ` (${pendingSync.changesCount} تعديل بانتظار الإنترنت للمزامنة التلقائية)`
-              : ' وسيُزامَن تلقائيًا عند عودة الإنترنت'}
+            {user
+              ? ' وسيرفع تلقائيًا عبر ذاكرة Firestore عند عودة الإنترنت'
+              : ''}
           </span>
         </div>
       )}
 
-      {isOnline && autoSyncedBanner && (
+      {store.undoEntry && (
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-4 left-4 z-40 max-w-sm flex items-center gap-2 rounded-xl bg-emerald-600 text-white px-3.5 py-2 text-xs font-medium shadow-lg print:hidden"
+          className="fixed bottom-4 right-4 z-40 max-w-sm flex items-center gap-2.5 rounded-xl bg-slate-900 dark:bg-slate-800 text-white border border-slate-700 px-3.5 py-2 text-xs sm:text-sm shadow-lg print:hidden"
         >
-          <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span>عاد الإنترنت — تمت المزامنة التلقائية لتعديلات الأوفلاين بنجاح.</span>
+          <span className="truncate">{store.undoEntry.label}</span>
+          <button
+            type="button"
+            onClick={() => dispatch({ type: 'UNDO_LAST' })}
+            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-lg transition-colors shrink-0"
+          >
+            <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>تراجع</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => dispatch({ type: 'DISMISS_UNDO' })}
+            aria-label="إغلاق إشعار التراجع"
+            className="p-0.5 text-slate-400 hover:text-white shrink-0"
+          >
+            <X className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
         </div>
       )}
     </div>
